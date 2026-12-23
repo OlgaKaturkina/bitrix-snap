@@ -592,6 +592,8 @@ class SettingsDialog(QDialog):
 
         self._tabs = QTabWidget(self)
         self._tabs.setIconSize(QSize(15, 15))
+        self._tabs.tabBar().setDrawBase(False)
+        self._tab_icon_names = ("webhook", "sparkle", "mail", "update")
         self._tabs.addTab(
             self._build_bitrix_tab(),
             make_ui_icon("webhook", palette.text_secondary, 15),
@@ -612,6 +614,8 @@ class SettingsDialog(QDialog):
             make_ui_icon("update", palette.text_secondary, 15),
             "Обновления",
         )
+        self._tabs.currentChanged.connect(self._refresh_tab_icons)
+        self._refresh_tab_icons(self._tabs.currentIndex())
         root.addWidget(self._tabs)
 
         # Тема и общие параметры приложения
@@ -671,6 +675,15 @@ class SettingsDialog(QDialog):
     def open_tab(self, index: int) -> None:
         if 0 <= index < self._tabs.count():
             self._tabs.setCurrentIndex(index)
+
+    def _refresh_tab_icons(self, active_index: int) -> None:
+        for idx, icon_name in enumerate(self._tab_icon_names):
+            color = (
+                self._palette.accent_soft_text
+                if idx == active_index
+                else self._palette.text_secondary
+            )
+            self._tabs.setTabIcon(idx, make_ui_icon(icon_name, color, 15))
 
     def updated_config(self) -> AppConfig:
         return self._config

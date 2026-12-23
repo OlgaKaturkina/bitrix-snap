@@ -478,25 +478,32 @@ QTabWidget::pane {{
     background-color: {p.card_bg};
     border: 1px solid {p.card_border};
     border-radius: 10px;
-    top: -1px;
+    margin-top: 8px;
     padding: 8px;
 }}
+QTabWidget::tab-bar {{
+    left: 0px;
+}}
+QTabBar {{
+    background-color: transparent;
+}}
 QTabBar::tab {{
-    background-color: {p.surface_alt};
-    border: 1px solid {p.card_border};
-    border-bottom: none;
-    border-top-left-radius: 8px;
-    border-top-right-radius: 8px;
+    background-color: transparent;
+    border: 1px solid transparent;
+    border-radius: 8px;
     padding: 7px 14px;
     margin-right: 4px;
     color: {p.text_secondary};
+    font-weight: 500;
 }}
 QTabBar::tab:hover {{
     background-color: {p.surface_hover};
+    border-color: {p.card_border};
     color: {p.text};
 }}
 QTabBar::tab:selected {{
-    background-color: {p.card_bg};
+    background-color: {p.accent_soft_bg};
+    border: 1px solid {p.accent_soft_border};
     color: {p.accent_soft_text};
     font-weight: 600;
 }}

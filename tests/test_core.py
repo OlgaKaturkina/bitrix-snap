@@ -677,10 +677,10 @@ def test_pipeline_dispatches_webhook_and_email() -> None:
 def test_branding_and_icon_assets() -> None:
     assert APP_NAME == "Задачник"
     assert APP_ID == "OlgaKaturkina.Zadachnik.App.1"
-    assert __version__ == "1.2.1"
+    assert __version__ == "1.2.2"
 
     headers = updater._github_headers("", __version__)
-    assert headers["User-Agent"] == "Zadachnik/1.2.1"
+    assert headers["User-Agent"] == "Zadachnik/1.2.2"
 
     png_path = PROJECT_ROOT / "assets" / "zadachnik.png"
     ico_path = PROJECT_ROOT / "assets" / "zadachnik.ico"
@@ -730,6 +730,9 @@ def test_theme_resolution_and_fluent_stylesheet() -> None:
         assert "QComboBox QAbstractItemView" in qss
         assert "QMenu" in qss
         assert "opacity:" not in qss
+        assert "top: -1px;" not in qss
+        assert "margin-top: 8px;" in qss
+        assert "QTabBar::tab:selected" in qss
 
 
 def test_build_shortcut_powershell_script(tmp_path: Path) -> None:
