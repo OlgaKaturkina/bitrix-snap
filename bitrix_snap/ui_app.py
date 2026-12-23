@@ -1500,6 +1500,10 @@ class MainWindow(QMainWindow):
         self._connect_system_theme_signal()
 
         QTimer.singleShot(1800, self._check_updates_silently)
+        self._update_timer = QTimer(self)
+        self._update_timer.setInterval(4 * 60 * 60 * 1000)
+        self._update_timer.timeout.connect(self._check_updates_silently)
+        self._update_timer.start()
 
     def _connect_system_theme_signal(self) -> None:
         app = QApplication.instance()

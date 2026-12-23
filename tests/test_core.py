@@ -677,10 +677,10 @@ def test_pipeline_dispatches_webhook_and_email() -> None:
 def test_branding_and_icon_assets() -> None:
     assert APP_NAME == "Задачник"
     assert APP_ID == "OlgaKaturkina.Zadachnik.App.1"
-    assert __version__ == "1.2.0"
+    assert __version__ == "1.2.1"
 
     headers = updater._github_headers("", __version__)
-    assert headers["User-Agent"] == "Zadachnik/1.2.0"
+    assert headers["User-Agent"] == "Zadachnik/1.2.1"
 
     png_path = PROJECT_ROOT / "assets" / "zadachnik.png"
     ico_path = PROJECT_ROOT / "assets" / "zadachnik.ico"
@@ -742,4 +742,147 @@ def test_build_shortcut_powershell_script(tmp_path: Path) -> None:
     script_keep = win_integration.build_shortcut_powershell_script(tmp_path, remove_legacy=False)
     assert "Задачник.lnk" in script_keep
     assert "Remove-Item" not in script_keep
+
+
+def test_build_shortcut_vbs_script(tmp_path: Path) -> None:
+    script = win_integration.build_shortcut_vbs_script(tmp_path / "Задачник", remove_legacy=True)
+    assert "Задачник.lnk" in script
+    assert "zadachnik.ico" in script
+    assert "BitrixSnap.lnk" in script
+    assert "DeleteFile" in script
+
+    script_keep = win_integration.build_shortcut_vbs_script(tmp_path, remove_legacy=False)
+    assert "Задачник.lnk" in script_keep
+    assert "DeleteFile" not in script_keep
+
+
+def test_updater_401_retries_anonymously_for_public_repo(tmp_path: Path) -> None:
+    cfg = config.AppConfig(update_repo="OlgaKaturkina/bitrix-snap", github_token="expired_tok")
+
+    # 1. check_for_updates retries without Authorization on 401
+    sess_check = MagicMock(spec=requests.Session)
+    sess_check.get.side_effect = [
+        _FakeResponse({"message": "Bad credentials"}, status_code=401),
+        _FakeResponse(
+            {
+                "tag_name": "v1.2.1",
+                "name": "Задачник v1.2.1",
+                "body": "Фикс",
+                "html_url": "https://github.com/OlgaKaturkina/bitrix-snap/releases/tag/v1.2.1",
+                "published_at": "2026-12-23T15:00:00Z",
+                "zipball_url": "https://api.github.com/repos/OlgaKaturkina/bitrix-snap/zipball/v1.2.1",
+                "assets": [],
+            },
+            status_code=200,
+        ),
+    ]
+    info = updater.check_for_updates(cfg, current_version="1.1.0", session=sess_check)
+    assert info.has_update is True
+    assert sess_check.get.call_count == 2
+    assert "Authorization" in sess_check.get.call_args_list[0][1]["headers"]
+    assert "Authorization" not in sess_check.get.call_args_list[1][1]["headers"]
+
+    # 2. If retry also fails (e.g. private repo), preserve 401 error message
+    sess_priv = MagicMock(spec=requests.Session)
+    sess_priv.get.side_effect = [
+        _FakeResponse({"message": "Bad credentials"}, status_code=401),
+        _FakeResponse({"message": "Not Found"}, status_code=404),
+    ]
+    with pytest.raises(updater.UpdateError, match="401"):
+        updater.check_for_updates(cfg, current_version="1.1.0", session=sess_priv)
+
+    # 3. download_and_stage_update retries anonymously on 401
+    zip_bytes = _make_zip_bytes(
+        {
+            "OlgaKaturkina-bitrix-snap-abc/app.py": b"print('ok')\n",
+            "OlgaKaturkina-bitrix-snap-abc/bitrix_snap/__init__.py": b"__version__ = '1.2.1'\n",
+            "OlgaKaturkina-bitrix-snap-abc/requirements.txt": b"requests>=2.32.0\n",
+        }
+    )
+    app_dir = tmp_path / "app"
+    app_dir.mkdir()
+    (app_dir / "requirements.txt").write_text("requests>=2.32.0\n", encoding="utf-8")
+
+    sess_dl = MagicMock(spec=requests.Session)
+    sess_dl.get.side_effect = [
+        _FakeResponse({"message": "Bad credentials"}, status_code=401),
+        _FakeResponse(status_code=200, content=zip_bytes),
+    ]
+    staged = updater.download_and_stage_update(info, cfg, app_dir=app_dir, session=sess_dl)
+    assert staged.version == "1.2.1"
+    assert sess_dl.get.call_count == 2
+    assert "Authorization" in sess_dl.get.call_args_list[0][1]["headers"]
+    assert "Authorization" not in sess_dl.get.call_args_list[1][1]["headers"]
+    updater.shutil.rmtree(staged.staging_dir, ignore_errors=True)
+
+
+def test_python_updater_script_compiles_executes_and_avoids_detached_process(tmp_path: Path) -> None:
+    staging_dir = tmp_path / "staging"
+    source_root = staging_dir / "extracted" / "repo-abc"
+    app_dir = tmp_path / "app"
+    log_path = tmp_path / "logs" / "update.log"
+
+    (source_root / "bitrix_snap").mkdir(parents=True)
+    (source_root / "app.py").write_text("print('updated')\n", encoding="utf-8")
+    (source_root / "bitrix_snap" / "__init__.py").write_text("__version__ = '1.2.1'\n", encoding="utf-8")
+    (source_root / "config.json").write_text('{"bad": true}', encoding="utf-8")
+    (source_root / ".venv" / "x").mkdir(parents=True)
+    (source_root / ".venv" / "x" / "skip.txt").write_text("no", encoding="utf-8")
+
+    (app_dir / "bitrix_snap" / "__pycache__").mkdir(parents=True)
+    (app_dir / "bitrix_snap" / "__pycache__" / "old.pyc").write_bytes(b"stale")
+    (app_dir / "config.json").write_text('{"keep": true}', encoding="utf-8")
+    (app_dir / ".venv").mkdir()
+    (app_dir / ".venv" / "ok.txt").write_text("keep", encoding="utf-8")
+
+    script = updater.build_windows_python_updater_script(
+        source_root=source_root,
+        app_dir=app_dir,
+        pid=0,
+        requirements_changed=False,
+        staging_dir=staging_dir,
+        log_path=log_path,
+    )
+    compiled = compile(script, "<apply_update.py>", "exec")
+    for token in (".venv", ".git", "config.json", "pythonw.exe", "app.py", "create_or_update_desktop_shortcut", "MessageBoxW", "update.log"):
+        assert token in script
+
+    # Execute generated script with mocked Popen to verify file copy, stale pyc cleanup, protection, and log
+    ns: dict = {}
+    with patch("subprocess.Popen") as mock_popen:
+        exec(compiled, ns)
+        exit_code = ns["main"]()
+
+    assert exit_code == 0
+    assert (app_dir / "app.py").read_text(encoding="utf-8") == "print('updated')\n"
+    assert (app_dir / "config.json").read_text(encoding="utf-8") == '{"keep": true}'
+    assert (app_dir / ".venv" / "ok.txt").read_text(encoding="utf-8") == "keep"
+    assert not (app_dir / ".venv" / "x").exists()
+    assert not (app_dir / "bitrix_snap" / "__pycache__" / "old.pyc").exists()
+    assert mock_popen.call_count == 1
+    assert log_path.is_file()
+    assert "Скопировано файлов: 2" in log_path.read_text(encoding="utf-8")
+
+    # Verify launch_windows_updater writes apply_update.py and never uses DETACHED_PROCESS or powershell
+    staging_dir2 = tmp_path / "staging2"
+    staging_dir2.mkdir()
+    staged = updater.StagedUpdate(
+        staging_dir=staging_dir2,
+        source_root=staging_dir2,
+        requirements_changed=False,
+        version="1.2.1",
+    )
+    with patch.object(updater.subprocess, "Popen") as mock_launch:
+        script_path = updater.launch_windows_updater(staged, app_dir=app_dir, pid=4321)
+
+    assert script_path == staging_dir2 / "apply_update.py"
+    assert script_path.is_file()
+    launched_cmd = mock_launch.call_args[0][0]
+    launched_kwargs = mock_launch.call_args[1]
+    assert "powershell" not in str(launched_cmd).lower()
+    assert launched_cmd[1] == str(script_path)
+    detached_flag = getattr(updater.subprocess, "DETACHED_PROCESS", 0x00000008)
+    assert (launched_kwargs.get("creationflags", 0) & detached_flag) == 0
+    assert launched_kwargs["close_fds"] is True
+
 
