@@ -9,7 +9,7 @@ pythonw = appDir & "\.venv\Scripts\pythonw.exe"
 appScript = appDir & "\app.py"
 
 If Not fso.FileExists(pythonw) Then
-    MsgBox "Virtual environment (.venv) not found." & vbCrLf & "Please run install.bat first.", vbExclamation, "BitrixSnap"
+    MsgBox "Virtual environment (.venv) not found." & vbCrLf & "Please run install.bat first.", vbExclamation, "Zadachnik"
     WScript.Quit 1
 End If
 

@@ -1,4 +1,4 @@
-"""Конфигурация BitrixSnap: загрузка, сохранение и проверка готовности."""
+"""Конфигурация «Задачника»: загрузка, сохранение и проверка готовности."""
 
 from __future__ import annotations
 
@@ -29,9 +29,15 @@ OPENAI_PRESETS: list[tuple[str, str, str, str]] = [
     ("custom", "Свой OpenAI-совместимый URL", "", ""),
 ]
 
+THEME_MODES: list[tuple[str, str]] = [
+    ("system", "Как в Windows (авто)"),
+    ("light", "Светлая"),
+    ("dark", "Тёмная"),
+]
+
 
 class AppConfig(BaseModel):
-    """Настройки приложения BitrixSnap."""
+    """Настройки приложения «Задачник»."""
 
     delivery_mode: Literal["webhook", "email"] = "webhook"
 
@@ -70,13 +76,15 @@ class AppConfig(BaseModel):
     smtp_username: str = ""
     smtp_password: str = ""
 
-    # Auto-update (private GitHub Releases)
+    # Auto-update (public or private GitHub Releases)
     update_repo: str = DEFAULT_UPDATE_REPO
     github_token: str = ""
     auto_check_updates: bool = True
 
     # UI preferences
-    always_on_top: bool = True
+    theme_mode: Literal["system", "light", "dark"] = "system"
+    layout_version: int = 1
+    always_on_top: bool = False
     auto_send_on_paste: bool = False
     minimize_to_tray: bool = True
     show_notifications: bool = True
@@ -86,7 +94,7 @@ class AppConfig(BaseModel):
 
 
 def get_config_path() -> Path:
-    """Возвращает путь к файлу конфигурации."""
+    """Возвращает путь к файлу конфигурации (путь сохранён для совместимости с v1.1.0)."""
     env_path = os.environ.get("BITRIXSNAP_CONFIG_PATH", "").strip()
     if env_path:
         return Path(env_path)

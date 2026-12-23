@@ -1,4 +1,4 @@
-"""Автообновление BitrixSnap через релизы приватного (или публичного) репозитория GitHub."""
+"""Автообновление «Задачника» через релизы приватного (или публичного) репозитория GitHub."""
 
 from __future__ import annotations
 
@@ -14,7 +14,7 @@ from typing import Callable, Optional
 
 import requests
 
-from . import __version__
+from . import APP_NAME, __version__
 from .config import AppConfig
 
 PROTECTED_TOP_LEVEL = {".venv", ".git", "__pycache__", ".pytest_cache", "config.json"}
@@ -69,7 +69,7 @@ def is_newer_version(latest: str, current: str) -> bool:
 
 
 def get_app_dir() -> Path:
-    """Возвращает корневую папку установки BitrixSnap."""
+    """Возвращает корневую папку установки «Задачника»."""
     return Path(__file__).resolve().parent.parent
 
 
@@ -77,7 +77,7 @@ def _github_headers(token: str, current_version: str, accept: str = "application
     headers = {
         "Accept": accept,
         "X-GitHub-Api-Version": "2022-11-28",
-        "User-Agent": f"BitrixSnap/{current_version}",
+        "User-Agent": f"Zadachnik/{current_version}",
     }
     clean_token = (token or "").strip()
     if clean_token:
@@ -207,7 +207,7 @@ def _is_source_root(path: Path) -> bool:
 
 
 def find_source_root(extracted_dir: Path) -> Path:
-    """Находит каталог с исходниками BitrixSnap внутри распакованного архива."""
+    """Находит каталог с исходниками «Задачника» внутри распакованного архива."""
     if _is_source_root(extracted_dir):
         return extracted_dir
 
@@ -220,7 +220,7 @@ def find_source_root(extracted_dir: Path) -> Path:
         if _is_source_root(parent):
             return parent
 
-    raise UpdateError("В скачанном архиве не найдены файлы BitrixSnap (app.py и bitrix_snap/).")
+    raise UpdateError("В скачанном архиве не найдены файлы «Задачника» (app.py и bitrix_snap/).")
 
 
 def _safe_extract_zip(zip_path: Path, target_dir: Path) -> None:
@@ -360,7 +360,7 @@ $updateDeps = {req_flag}
 $stagingDir = {_ps_quote(staging_dir)}
 $protected = @('.venv', '.git', '__pycache__', '.pytest_cache', 'config.json')
 
-# 1. Ждём закрытия текущего процесса BitrixSnap (до 20 секунд)
+# 1. Ждём закрытия текущего процесса {APP_NAME} (до 20 секунд)
 for ($i = 0; $i -lt 40; $i++) {{
     $proc = Get-Process -Id $targetPid -ErrorAction SilentlyContinue
     if (-not $proc) {{ break }}
@@ -387,11 +387,36 @@ Get-ChildItem -LiteralPath $srcPrefix -Recurse -File -Force | ForEach-Object {{
 $venvPython = Join-Path $appDir '.venv\\Scripts\\python.exe'
 $reqFile = Join-Path $appDir 'requirements.txt'
 if ($updateDeps -and (Test-Path -LiteralPath $venvPython) -and (Test-Path -LiteralPath $reqFile)) {{
-    Write-Host 'Обновляю зависимости BitrixSnap...'
+    Write-Host 'Обновляю зависимости «{APP_NAME}»...'
     & $venvPython -m pip install --disable-pip-version-check -r $reqFile
 }}
 
-# 4. Перезапускаем BitrixSnap
+# 4. Обновляем ярлык «{APP_NAME}» с иконкой и удаляем старый BitrixSnap.lnk
+try {{
+    $ws = New-Object -ComObject WScript.Shell
+    $desktop = [Environment]::GetFolderPath('Desktop')
+    $lnkPath = Join-Path $desktop '{APP_NAME}.lnk'
+    $pythonwLnk = Join-Path $appDir '.venv\\Scripts\\pythonw.exe'
+    $appPyLnk = Join-Path $appDir 'app.py'
+    $icoPath = Join-Path $appDir 'assets\\zadachnik.ico'
+    $lnk = $ws.CreateShortcut($lnkPath)
+    $lnk.TargetPath = $pythonwLnk
+    $lnk.Arguments = '"' + $appPyLnk + '"'
+    $lnk.WorkingDirectory = $appDir
+    $lnk.Description = '{APP_NAME} — скриншоты в задачи Битрикс24'
+    if (Test-Path -LiteralPath $icoPath) {{
+        $lnk.IconLocation = $icoPath + ',0'
+    }}
+    $lnk.Save()
+    $legacyLnk = Join-Path $desktop 'BitrixSnap.lnk'
+    if (Test-Path -LiteralPath $legacyLnk) {{
+        Remove-Item -LiteralPath $legacyLnk -Force -ErrorAction SilentlyContinue
+    }}
+}} catch {{
+    # Не мешаем перезапуску, если рабочий стол недоступен
+}}
+
+# 5. Перезапускаем «{APP_NAME}»
 $vbs = Join-Path $appDir 'BitrixSnap.vbs'
 $pythonw = Join-Path $appDir '.venv\\Scripts\\pythonw.exe'
 $appPy = Join-Path $appDir 'app.py'
@@ -401,7 +426,7 @@ if (Test-Path -LiteralPath $vbs) {{
     Start-Process -FilePath $pythonw -ArgumentList ('"' + $appPy + '"') -WorkingDirectory $appDir
 }}
 
-# 5. Очищаем временную папку обновления
+# 6. Очищаем временную папку обновления
 Start-Sleep -Seconds 2
 Remove-Item -LiteralPath $stagingDir -Recurse -Force -ErrorAction SilentlyContinue
 """

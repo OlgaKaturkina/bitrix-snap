@@ -4,7 +4,7 @@ setlocal EnableExtensions
 
 cd /d "%~dp0"
 echo ============================================
-echo   BitrixSnap — установка для Windows
+echo   Задачник — установка для Windows
 echo ============================================
 echo.
 
@@ -54,25 +54,17 @@ if errorlevel 1 (
     exit /b 1
 )
 
-echo [4/4] Создаю ярлык BitrixSnap на рабочем столе...
+echo [4/4] Создаю ярлык "Задачник" на рабочем столе...
 set "APP_DIR=%~dp0"
 if "%APP_DIR:~-1%"=="\" set "APP_DIR=%APP_DIR:~0,-1%"
-powershell -NoProfile -ExecutionPolicy Bypass -Command ^
-  "$ws = New-Object -ComObject WScript.Shell; " ^
-  "$desktop = [Environment]::GetFolderPath('Desktop'); " ^
-  "$lnk = $ws.CreateShortcut((Join-Path $desktop 'BitrixSnap.lnk')); " ^
-  "$lnk.TargetPath = Join-Path '%APP_DIR%' '.venv\Scripts\pythonw.exe'; " ^
-  "$lnk.Arguments = '\"' + (Join-Path '%APP_DIR%' 'app.py') + '\"'; " ^
-  "$lnk.WorkingDirectory = '%APP_DIR%'; " ^
-  "$lnk.Description = 'BitrixSnap — скриншоты в задачи Битрикс24'; " ^
-  "$lnk.Save()"
+".venv\Scripts\python.exe" -c "from pathlib import Path; from bitrix_snap.win_integration import create_or_update_desktop_shortcut; create_or_update_desktop_shortcut(Path.cwd())"
 
 echo.
 echo Установка завершена!
-echo Ярлык "BitrixSnap" создан на рабочем столе.
+echo Ярлык "Задачник" с иконкой создан на рабочем столе.
 echo Также можно запускать через BitrixSnap.vbs (без окна консоли).
 echo.
-set /p RUN_NOW="Запустить BitrixSnap прямо сейчас? (Y/N): "
+set /p RUN_NOW="Запустить Задачник прямо сейчас? (Y/N): "
 if /i "%RUN_NOW%"=="Y" (
     start "" wscript.exe "%APP_DIR%\BitrixSnap.vbs"
 ) else if /i "%RUN_NOW%"=="Д" (

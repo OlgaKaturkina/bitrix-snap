@@ -1,4 +1,4 @@
-"""Юнит-тесты BitrixSnap (config, image_utils, ai_analyzer, bitrix_webhook, email_sender, updater, pipeline)."""
+"""Юнит-тесты «Задачника» (branding, assets, config, theme, win_integration, image_utils, ai_analyzer, bitrix_webhook, email_sender, updater, pipeline)."""
 
 from __future__ import annotations
 
@@ -21,6 +21,8 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from bitrix_snap import (
+    APP_ID,
+    APP_NAME,
     __version__,
     ai_analyzer,
     bitrix_webhook,
@@ -28,7 +30,9 @@ from bitrix_snap import (
     email_sender,
     image_utils,
     pipeline,
+    theme,
     updater,
+    win_integration,
 )
 
 
@@ -625,6 +629,9 @@ def test_download_stage_and_copy_preserves_protected_dirs(tmp_path: Path) -> Non
     )
     assert "'.venv', '.git', '__pycache__', '.pytest_cache', 'config.json'" in script
     assert "pip install" in script
+    assert "Задачник.lnk" in script
+    assert "zadachnik.ico" in script
+    assert "BitrixSnap.lnk" in script
     assert "BitrixSnap.vbs" in script
 
 
@@ -663,3 +670,76 @@ def test_pipeline_dispatches_webhook_and_email() -> None:
     ):
         res_em = pipeline.process_screenshot_to_task(img, cfg_em)
     assert res_em.mode == "email"
+
+
+# --- v1.2.0: Задачник branding, assets, theme, win_integration ---
+
+def test_branding_and_icon_assets() -> None:
+    assert APP_NAME == "Задачник"
+    assert APP_ID == "OlgaKaturkina.Zadachnik.App.1"
+    assert __version__ == "1.2.0"
+
+    headers = updater._github_headers("", __version__)
+    assert headers["User-Agent"] == "Zadachnik/1.2.0"
+
+    png_path = PROJECT_ROOT / "assets" / "zadachnik.png"
+    ico_path = PROJECT_ROOT / "assets" / "zadachnik.ico"
+    assert png_path.is_file()
+    assert ico_path.is_file()
+
+    with Image.open(png_path) as png_img:
+        assert png_img.size == (256, 256)
+
+    with Image.open(ico_path) as ico_img:
+        sizes = ico_img.info.get("sizes") or set()
+        for expected_size in ((16, 16), (24, 24), (32, 32), (48, 48), (64, 64), (128, 128), (256, 256)):
+            assert expected_size in sizes
+
+
+def test_v12_config_defaults_and_legacy_config_path(monkeypatch: pytest.MonkeyPatch) -> None:
+    cfg = config.AppConfig()
+    assert cfg.theme_mode == "system"
+    assert cfg.layout_version == 1
+    assert cfg.always_on_top is False
+
+    monkeypatch.delenv("BITRIXSNAP_CONFIG_PATH", raising=False)
+    default_path = config.get_config_path()
+    assert default_path.name == "config.json"
+    assert default_path.parent.name.lower() == "bitrixsnap"
+
+
+def test_theme_resolution_and_fluent_stylesheet() -> None:
+    assert theme.resolve_is_dark("dark", qt_dark=False) is True
+    assert theme.resolve_is_dark("light", qt_dark=True) is False
+    assert theme.resolve_is_dark("system", qt_dark=True) is True
+    assert theme.resolve_is_dark("system", qt_dark=False) is False
+
+    with patch.object(theme, "detect_windows_dark_mode", return_value=True):
+        assert theme.resolve_is_dark("system", qt_dark=None) is True
+    with patch.object(theme, "detect_windows_dark_mode", return_value=False):
+        assert theme.resolve_is_dark("system", qt_dark=None) is False
+    with patch.object(theme, "detect_windows_dark_mode", return_value=None):
+        assert theme.resolve_is_dark("system", qt_dark=None) is False
+
+    for palette in (theme.LIGHT_PALETTE, theme.DARK_PALETTE):
+        qss = theme.build_stylesheet(palette)
+        assert "#recentScroll" in qss
+        assert "#recentViewport" in qss
+        assert "#recentContainer" in qss
+        assert "background-color: transparent;" in qss
+        assert "QComboBox QAbstractItemView" in qss
+        assert "QMenu" in qss
+        assert "opacity:" not in qss
+
+
+def test_build_shortcut_powershell_script(tmp_path: Path) -> None:
+    script = win_integration.build_shortcut_powershell_script(tmp_path / "Задачник", remove_legacy=True)
+    assert "Задачник.lnk" in script
+    assert "zadachnik.ico" in script
+    assert "BitrixSnap.lnk" in script
+    assert "Remove-Item" in script
+
+    script_keep = win_integration.build_shortcut_powershell_script(tmp_path, remove_legacy=False)
+    assert "Задачник.lnk" in script_keep
+    assert "Remove-Item" not in script_keep
+

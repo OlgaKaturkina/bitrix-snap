@@ -1,4 +1,4 @@
-"""Графический интерфейс BitrixSnap на PySide6 для Windows."""
+"""Графический интерфейс «Задачника» на PySide6 в стиле Windows 11 Fluent."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ import html
 import os
 import sys
 from pathlib import Path
-from typing import Optional
+from typing import Literal, Optional
 
 from PySide6.QtCore import (
     QBuffer,
@@ -22,16 +22,12 @@ from PySide6.QtCore import (
 )
 from PySide6.QtGui import (
     QAction,
-    QColor,
     QDesktopServices,
     QDragEnterEvent,
     QDropEvent,
-    QFont,
     QIcon,
     QImage,
     QKeySequence,
-    QPainter,
-    QPen,
     QPixmap,
     QShortcut,
 )
@@ -48,6 +44,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QMainWindow,
+    QMenu,
     QMessageBox,
     QPlainTextEdit,
     QProgressBar,
@@ -70,14 +67,22 @@ from .bitrix_webhook import BitrixWebhookClient, ConnectionCheckResult
 from .config import (
     GEMINI_MODELS,
     OPENAI_PRESETS,
+    THEME_MODES,
     AppConfig,
     load_config,
     save_config,
     validate_ready_for_send,
 )
 from .email_sender import test_smtp_connection
+from .icons import load_app_icon, make_ui_icon
 from .image_utils import PreparedImage, load_image_file, prepare_image_bytes
 from .pipeline import TaskResult, process_screenshot_to_task
+from .theme import (
+    ThemePalette,
+    build_stylesheet,
+    get_palette,
+    resolve_is_dark,
+)
 from .updater import (
     StagedUpdate,
     UpdateInfo,
@@ -87,255 +92,13 @@ from .updater import (
     get_app_dir,
     launch_windows_updater,
 )
+from .win_integration import (
+    apply_windows_titlebar_theme,
+    create_or_update_desktop_shortcut,
+)
 
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif", ".tif", ".tiff"}
-
-STYLESHEET = """
-QWidget {
-    font-family: "Segoe UI", "Inter", "Arial", sans-serif;
-    font-size: 13px;
-    color: #1B2430;
-}
-QMainWindow, QDialog {
-    background-color: #F4F6FA;
-}
-#headerTitle {
-    font-size: 16px;
-    font-weight: 700;
-    color: #0F1C2E;
-}
-#modeBadgeOk {
-    background-color: #E3F1FD;
-    color: #0B66C3;
-    border: 1px solid #B7D8F7;
-    border-radius: 10px;
-    padding: 3px 10px;
-    font-size: 11px;
-    font-weight: 600;
-}
-#modeBadgeOk:hover {
-    background-color: #D2E8FC;
-}
-#modeBadgeEmail {
-    background-color: #E6F6EF;
-    color: #137A4B;
-    border: 1px solid #B4E2CC;
-    border-radius: 10px;
-    padding: 3px 10px;
-    font-size: 11px;
-    font-weight: 600;
-}
-#modeBadgeEmail:hover {
-    background-color: #D3F0E3;
-}
-#modeBadgeWarn {
-    background-color: #FFF4E5;
-    color: #B25E09;
-    border: 1px solid #F7D3A2;
-    border-radius: 10px;
-    padding: 3px 10px;
-    font-size: 11px;
-    font-weight: 600;
-}
-#modeBadgeWarn:hover {
-    background-color: #FFE7C7;
-}
-#updateBtn {
-    background-color: #137A4B;
-    color: #FFFFFF;
-    border: none;
-    border-radius: 10px;
-    padding: 3px 10px;
-    font-size: 11px;
-    font-weight: 600;
-}
-#updateBtn:hover {
-    background-color: #0F623C;
-}
-#updateBtn:disabled {
-    background-color: #8FC4AA;
-}
-QToolButton#iconBtn {
-    background-color: #FFFFFF;
-    border: 1px solid #DDE3EC;
-    border-radius: 8px;
-    padding: 4px 6px;
-    min-width: 28px;
-    min-height: 26px;
-}
-QToolButton#iconBtn:hover {
-    background-color: #EAF2FB;
-    border-color: #9CC2EC;
-}
-QToolButton#iconBtn:checked {
-    background-color: #E3F1FD;
-    border-color: #0B66C3;
-    color: #0B66C3;
-}
-QFrame#dropZone {
-    background-color: #FFFFFF;
-    border: 2px dashed #C7D2E2;
-    border-radius: 12px;
-}
-QFrame#dropZone[dragActive="true"] {
-    background-color: #EDF6FF;
-    border: 2px dashed #0B66C3;
-}
-QFrame#dropZone[hasImage="true"] {
-    background-color: #FFFFFF;
-    border: 1px solid #DDE3EC;
-}
-QPushButton#primaryBtn {
-    background-color: #0B66C3;
-    color: #FFFFFF;
-    border: none;
-    border-radius: 9px;
-    padding: 10px 16px;
-    font-weight: 600;
-    font-size: 13px;
-}
-QPushButton#primaryBtn:hover {
-    background-color: #0954A1;
-}
-QPushButton#primaryBtn:pressed {
-    background-color: #074483;
-}
-QPushButton#primaryBtn:disabled {
-    background-color: #A9C2DF;
-    color: #F4F7FA;
-}
-QPushButton#secondaryBtn {
-    background-color: #FFFFFF;
-    color: #1B2430;
-    border: 1px solid #CFD8E5;
-    border-radius: 8px;
-    padding: 6px 12px;
-    font-weight: 500;
-}
-QPushButton#secondaryBtn:hover {
-    background-color: #EFF4FA;
-    border-color: #9FB4D1;
-}
-QPushButton#secondaryBtn:disabled {
-    color: #8E9BAE;
-    background-color: #F1F4F8;
-}
-QToolButton#clearImgBtn {
-    background-color: #F2F5F9;
-    border: 1px solid #D7DFEA;
-    border-radius: 11px;
-    color: #4A5568;
-    font-weight: 700;
-    min-width: 22px;
-    min-height: 22px;
-}
-QToolButton#clearImgBtn:hover {
-    background-color: #FFE8E8;
-    border-color: #EFA9A9;
-    color: #B42318;
-}
-QLineEdit, QPlainTextEdit, QComboBox, QSpinBox {
-    background-color: #FFFFFF;
-    border: 1px solid #D2DAE6;
-    border-radius: 8px;
-    padding: 6px 9px;
-    selection-background-color: #2FC6F6;
-    selection-color: #0F1C2E;
-}
-QLineEdit:focus, QPlainTextEdit:focus, QComboBox:focus, QSpinBox:focus {
-    border-color: #0B66C3;
-}
-QProgressBar {
-    background-color: #E5EBF3;
-    border: none;
-    border-radius: 3px;
-    max-height: 5px;
-    min-height: 5px;
-}
-QProgressBar::chunk {
-    background-color: #0B66C3;
-    border-radius: 3px;
-}
-QFrame#recentCard {
-    background-color: #FFFFFF;
-    border: 1px solid #E1E7F0;
-    border-radius: 9px;
-}
-QScrollArea#recentScroll {
-    border: none;
-    background: transparent;
-}
-QTabWidget::pane {
-    background-color: #FFFFFF;
-    border: 1px solid #DDE3EC;
-    border-radius: 10px;
-    top: -1px;
-    padding: 8px;
-}
-QTabBar::tab {
-    background-color: #E9EEF5;
-    border: 1px solid #DDE3EC;
-    border-bottom: none;
-    border-top-left-radius: 8px;
-    border-top-right-radius: 8px;
-    padding: 7px 14px;
-    margin-right: 4px;
-    color: #4A5668;
-}
-QTabBar::tab:selected {
-    background-color: #FFFFFF;
-    color: #0B66C3;
-    font-weight: 600;
-}
-"""
-
-
-def build_app_icon(size: int = 64) -> QIcon:
-    """Программно рисует иконку приложения без внешних файлов ресурсов."""
-    pixmap = QPixmap(size, size)
-    pixmap.fill(Qt.GlobalColor.transparent)
-
-    painter = QPainter(pixmap)
-    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-
-    # Фон — скруглённый квадрат фирменного синего оттенка Битрикс24
-    painter.setPen(Qt.PenStyle.NoPen)
-    painter.setBrush(QColor("#0B66C3"))
-    radius = size * 0.22
-    painter.drawRoundedRect(2, 2, size - 4, size - 4, radius, radius)
-
-    # Небольшой акцент сверху справа (голубой Битрикс)
-    painter.setBrush(QColor("#2FC6F6"))
-    painter.drawEllipse(int(size * 0.60), int(size * 0.14), int(size * 0.24), int(size * 0.24))
-
-    # Рамка скриншота + галочка задачи внутри
-    pen = QPen(QColor("#FFFFFF"))
-    pen.setWidthF(max(2.0, size * 0.075))
-    pen.setCapStyle(Qt.PenCapStyle.RoundCap)
-    pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
-    painter.setPen(pen)
-    painter.setBrush(Qt.BrushStyle.NoBrush)
-
-    m = size * 0.23
-    s = size - 2 * m
-    painter.drawRoundedRect(int(m), int(m + size * 0.04), int(s), int(s * 0.90), 6, 6)
-
-    # Галочка
-    painter.drawLine(
-        int(size * 0.34),
-        int(size * 0.54),
-        int(size * 0.45),
-        int(size * 0.65),
-    )
-    painter.drawLine(
-        int(size * 0.45),
-        int(size * 0.65),
-        int(size * 0.66),
-        int(size * 0.42),
-    )
-
-    painter.end()
-    return QIcon(pixmap)
+LAYOUT_VERSION = 2
 
 
 def _qimage_to_png_bytes(qimg: QImage) -> bytes:
@@ -351,7 +114,6 @@ def _extract_image_from_mimedata(mime_data) -> Optional[PreparedImage]:
     if mime_data is None:
         return None
 
-    # 1. Изображение напрямую (скриншот в буфере обмена или drag-and-drop картинки)
     if mime_data.hasImage():
         raw_img = mime_data.imageData()
         if isinstance(raw_img, QImage) and not raw_img.isNull():
@@ -359,7 +121,6 @@ def _extract_image_from_mimedata(mime_data) -> Optional[PreparedImage]:
         if isinstance(raw_img, QPixmap) and not raw_img.isNull():
             return prepare_image_bytes(_qimage_to_png_bytes(raw_img.toImage()))
 
-    # 2. Файлы, скопированные в проводнике Windows или перетащенные с рабочего стола
     if mime_data.hasUrls():
         for url in mime_data.urls():
             if not url.isLocalFile():
@@ -376,6 +137,20 @@ def _format_size_kb(byte_count: int) -> str:
     if kb >= 1024:
         return f"{kb / 1024.0:.1f} МБ"
     return f"{max(1, round(kb))} КБ"
+
+
+def _detect_qt_dark() -> Optional[bool]:
+    app = QApplication.instance()
+    if app is None:
+        return None
+    hints = app.styleHints()
+    if hasattr(hints, "colorScheme") and hasattr(Qt, "ColorScheme"):
+        scheme = hints.colorScheme()
+        if scheme == Qt.ColorScheme.Dark:
+            return True
+        if scheme == Qt.ColorScheme.Light:
+            return False
+    return None
 
 
 class SendWorker(QThread):
@@ -547,7 +322,7 @@ class UpdateDownloadWorker(QThread):
 
 
 class CommentEdit(QPlainTextEdit):
-    """Поле комментария: поддерживает Ctrl+Enter для отправки и вставку скриншота по Ctrl+V."""
+    """Поле комментария: Ctrl+Enter отправляет, Ctrl+V с картинкой загружает скриншот."""
 
     send_requested = Signal()
     image_pasted = Signal(object)  # PreparedImage
@@ -576,69 +351,69 @@ class CommentEdit(QPlainTextEdit):
 
 
 class DropZoneWidget(QFrame):
-    """Область перетаскивания, выбора файла и предпросмотра скриншота."""
+    """Область перетаскивания, выбора файла и крупного предпросмотра скриншота."""
 
     image_selected = Signal(object)  # PreparedImage
     image_error = Signal(str)
     cleared = Signal()
 
-    def __init__(self, parent: Optional[QWidget] = None) -> None:
+    def __init__(self, palette: ThemePalette, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
         self.setObjectName("dropZone")
         self.setAcceptDrops(True)
-        self.setMinimumHeight(188)
+        self.setMinimumHeight(230)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setProperty("dragActive", False)
         self.setProperty("hasImage", False)
 
+        self._palette = palette
         self._prepared: Optional[PreparedImage] = None
+        self._full_pixmap = QPixmap()
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(12, 12, 12, 12)
-        root.setSpacing(6)
+        root.setContentsMargins(14, 14, 14, 14)
+        root.setSpacing(8)
 
         # Пустое состояние
         self._empty_box = QWidget(self)
         empty_layout = QVBoxLayout(self._empty_box)
-        empty_layout.setContentsMargins(8, 22, 8, 22)
-        empty_layout.setSpacing(6)
+        empty_layout.setContentsMargins(12, 24, 12, 24)
+        empty_layout.setSpacing(8)
         empty_layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
 
-        icon_label = QLabel("📷", self._empty_box)
-        icon_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        icon_font = QFont()
-        icon_font.setPointSize(24)
-        icon_label.setFont(icon_font)
+        self._cam_icon_label = QLabel(self._empty_box)
+        self._cam_icon_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
 
-        title_label = QLabel("Вставьте скриншот (Ctrl+V)\nили перетащите файл сюда", self._empty_box)
-        title_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        title_label.setStyleSheet("font-weight: 600; font-size: 13px; color: #263447;")
+        self._title_label = QLabel(
+            "Вставьте скриншот (Ctrl+V)\nили перетащите файл сюда", self._empty_box
+        )
+        self._title_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
 
-        hint_label = QLabel("Нажмите, чтобы выбрать картинку • PNG, JPG, WEBP, BMP", self._empty_box)
-        hint_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        hint_label.setStyleSheet("font-size: 11px; color: #6B7A90;")
+        self._hint_label = QLabel(
+            "Нажмите, чтобы выбрать картинку • PNG, JPG, WEBP, BMP", self._empty_box
+        )
+        self._hint_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
 
-        empty_layout.addWidget(icon_label)
-        empty_layout.addWidget(title_label)
-        empty_layout.addWidget(hint_label)
+        empty_layout.addWidget(self._cam_icon_label)
+        empty_layout.addWidget(self._title_label)
+        empty_layout.addWidget(self._hint_label)
         root.addWidget(self._empty_box, 1)
 
         # Состояние с картинкой
         self._preview_box = QWidget(self)
         preview_layout = QVBoxLayout(self._preview_box)
         preview_layout.setContentsMargins(0, 0, 0, 0)
-        preview_layout.setSpacing(6)
+        preview_layout.setSpacing(8)
 
         top_row = QHBoxLayout()
         top_row.setContentsMargins(0, 0, 0, 0)
         self._info_label = QLabel("", self._preview_box)
-        self._info_label.setStyleSheet("font-size: 11px; color: #5B6B82;")
         self._info_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
 
         self._clear_btn = QToolButton(self._preview_box)
         self._clear_btn.setObjectName("clearImgBtn")
-        self._clear_btn.setText("✕")
         self._clear_btn.setToolTip("Убрать скриншот")
+        self._clear_btn.setIconSize(QSize(13, 13))
         self._clear_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._clear_btn.clicked.connect(self.clear_image)
 
@@ -647,13 +422,32 @@ class DropZoneWidget(QFrame):
 
         self._thumb_label = QLabel(self._preview_box)
         self._thumb_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._thumb_label.setMinimumHeight(140)
-        self._thumb_label.setStyleSheet("background-color: #F7F9FC; border-radius: 6px;")
+        self._thumb_label.setMinimumHeight(185)
 
         preview_layout.addLayout(top_row)
         preview_layout.addWidget(self._thumb_label, 1)
         self._preview_box.setVisible(False)
         root.addWidget(self._preview_box, 1)
+
+        self.apply_theme(palette)
+
+    def apply_theme(self, palette: ThemePalette) -> None:
+        self._palette = palette
+        cam_icon = make_ui_icon("camera", palette.accent_soft_text if palette.is_dark else palette.accent, size=40)
+        self._cam_icon_label.setPixmap(cam_icon.pixmap(40, 40))
+        self._title_label.setStyleSheet(
+            f"font-weight: 600; font-size: 14px; color: {palette.text};"
+        )
+        self._hint_label.setStyleSheet(
+            f"font-size: 11px; color: {palette.text_muted};"
+        )
+        self._info_label.setStyleSheet(
+            f"font-size: 11px; color: {palette.text_secondary};"
+        )
+        self._clear_btn.setIcon(make_ui_icon("clear", palette.text_secondary, size=13))
+        self._thumb_label.setStyleSheet(
+            f"background-color: {palette.card_bg}; border: 1px solid {palette.card_border}; border-radius: 7px;"
+        )
 
     def current_image(self) -> Optional[PreparedImage]:
         return self._prepared
@@ -684,12 +478,11 @@ class DropZoneWidget(QFrame):
         self.cleared.emit()
 
     def _update_thumbnail(self) -> None:
-        pixmap = getattr(self, "_full_pixmap", QPixmap())
-        if pixmap.isNull():
+        if self._full_pixmap.isNull():
             return
-        max_w = max(220, self.width() - 32)
-        max_h = 160
-        scaled = pixmap.scaled(
+        max_w = max(260, min(self.width() - 36, 460))
+        max_h = max(185, min(self.height() - 62, 260))
+        scaled = self._full_pixmap.scaled(
             QSize(max_w, max_h),
             Qt.AspectRatioMode.KeepAspectRatio,
             Qt.TransformationMode.SmoothTransformation,
@@ -709,11 +502,11 @@ class DropZoneWidget(QFrame):
 
     def mousePressEvent(self, event) -> None:  # type: ignore[override]
         if event.button() == Qt.MouseButton.LeftButton and self._prepared is None:
-            self._browse_file()
+            self.browse_file()
             return
         super().mousePressEvent(event)
 
-    def _browse_file(self) -> None:
+    def browse_file(self) -> None:
         file_path, _ = QFileDialog.getOpenFileName(
             self,
             "Выберите скриншот",
@@ -769,10 +562,19 @@ class DropZoneWidget(QFrame):
 class SettingsDialog(QDialog):
     """Окно настроек (Битрикс24 / AI / Почта / Обновления)."""
 
-    def __init__(self, config: AppConfig, parent: Optional[QWidget] = None) -> None:
+    def __init__(
+        self,
+        config: AppConfig,
+        app_icon: QIcon,
+        palette: ThemePalette,
+        parent: Optional[QWidget] = None,
+    ) -> None:
         super().__init__(parent)
-        self.setWindowTitle(f"Настройки {APP_NAME}")
-        self.setMinimumWidth(560)
+        self._icon = app_icon
+        self._palette = palette
+        self.setWindowTitle(f"Настройки — {APP_NAME}")
+        self.setWindowIcon(app_icon)
+        self.setMinimumWidth(590)
         self.setModal(True)
 
         self._config = config.model_copy(deep=True)
@@ -785,40 +587,86 @@ class SettingsDialog(QDialog):
         self._pending_update: Optional[UpdateInfo] = None
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(14, 14, 14, 14)
-        root.setSpacing(10)
+        root.setContentsMargins(16, 16, 16, 16)
+        root.setSpacing(12)
 
         self._tabs = QTabWidget(self)
-        self._tabs.addTab(self._build_bitrix_tab(), "Битрикс24")
-        self._tabs.addTab(self._build_ai_tab(), "AI")
-        self._tabs.addTab(self._build_email_tab(), "Почта (запасной)")
-        self._tabs.addTab(self._build_updates_tab(), "Обновления")
+        self._tabs.setIconSize(QSize(15, 15))
+        self._tabs.addTab(
+            self._build_bitrix_tab(),
+            make_ui_icon("webhook", palette.text_secondary, 15),
+            "Битрикс24",
+        )
+        self._tabs.addTab(
+            self._build_ai_tab(),
+            make_ui_icon("sparkle", palette.text_secondary, 15),
+            "AI",
+        )
+        self._tabs.addTab(
+            self._build_email_tab(),
+            make_ui_icon("mail", palette.text_secondary, 15),
+            "Почта (запасной)",
+        )
+        self._tabs.addTab(
+            self._build_updates_tab(),
+            make_ui_icon("update", palette.text_secondary, 15),
+            "Обновления",
+        )
         root.addWidget(self._tabs)
 
-        # Общие параметры приложения
-        app_row = QHBoxLayout()
-        self._tray_cb = QCheckBox("Сворачивать в трей при закрытии", self)
+        # Тема и общие параметры приложения
+        prefs_row = QHBoxLayout()
+        prefs_row.setSpacing(10)
+
+        theme_icon = QLabel(self)
+        theme_icon.setPixmap(make_ui_icon("theme", palette.text_secondary, 15).pixmap(15, 15))
+        theme_lbl = QLabel("Тема:", self)
+        self._theme_combo = QComboBox(self)
+        selected_theme_idx = 0
+        for idx, (mode_id, mode_label) in enumerate(THEME_MODES):
+            self._theme_combo.addItem(mode_label, mode_id)
+            if mode_id == self._config.theme_mode:
+                selected_theme_idx = idx
+        self._theme_combo.setCurrentIndex(selected_theme_idx)
+
+        self._tray_cb = QCheckBox("Сворачивать в трей", self)
         self._tray_cb.setChecked(self._config.minimize_to_tray)
-        self._notif_cb = QCheckBox("Показывать уведомления Windows", self)
+        self._notif_cb = QCheckBox("Уведомления Windows", self)
         self._notif_cb.setChecked(self._config.show_notifications)
-        app_row.addWidget(self._tray_cb)
-        app_row.addWidget(self._notif_cb)
-        app_row.addStretch(1)
-        root.addLayout(app_row)
+
+        prefs_row.addWidget(theme_icon)
+        prefs_row.addWidget(theme_lbl)
+        prefs_row.addWidget(self._theme_combo)
+        prefs_row.addSpacing(8)
+        prefs_row.addWidget(self._tray_cb)
+        prefs_row.addWidget(self._notif_cb)
+        prefs_row.addStretch(1)
+        root.addLayout(prefs_row)
 
         # Кнопки Сохранить / Отмена
         btn_row = QHBoxLayout()
+        btn_row.setSpacing(8)
         btn_row.addStretch(1)
+
         cancel_btn = QPushButton("Отмена", self)
         cancel_btn.setObjectName("secondaryBtn")
+        cancel_btn.setIcon(make_ui_icon("clear", palette.text_secondary, 14))
+        cancel_btn.setIconSize(QSize(14, 14))
         cancel_btn.clicked.connect(self.reject)
 
         save_btn = QPushButton("Сохранить", self)
         save_btn.setObjectName("primaryBtn")
+        save_btn.setIcon(make_ui_icon("check", palette.accent_text, 15))
+        save_btn.setIconSize(QSize(15, 15))
         save_btn.clicked.connect(self._on_save)
+
         btn_row.addWidget(cancel_btn)
         btn_row.addWidget(save_btn)
         root.addLayout(btn_row)
+
+    def showEvent(self, event) -> None:  # type: ignore[override]
+        super().showEvent(event)
+        apply_windows_titlebar_theme(int(self.winId()), self._palette.is_dark)
 
     def open_tab(self, index: int) -> None:
         if 0 <= index < self._tabs.count():
@@ -829,6 +677,15 @@ class SettingsDialog(QDialog):
 
     def pending_update(self) -> Optional[UpdateInfo]:
         return self._pending_update
+
+    def _set_status(self, label: QLabel, text: str, kind: Literal["neutral", "ok", "error"] = "neutral") -> None:
+        color = {
+            "neutral": self._palette.text_secondary,
+            "ok": self._palette.success,
+            "error": self._palette.danger,
+        }[kind]
+        label.setStyleSheet(f"font-size: 11px; color: {color};")
+        label.setText(text)
 
     def _make_secret_row(self, value: str, placeholder: str) -> tuple[QWidget, QLineEdit]:
         container = QWidget(self)
@@ -842,18 +699,25 @@ class SettingsDialog(QDialog):
 
         toggle = QToolButton(container)
         toggle.setObjectName("iconBtn")
-        toggle.setText("👁")
         toggle.setCheckable(True)
+        toggle.setIcon(make_ui_icon("eye", self._palette.text_secondary, 15))
+        toggle.setIconSize(QSize(15, 15))
         toggle.setToolTip("Показать / скрыть")
-        toggle.toggled.connect(
-            lambda checked: edit.setEchoMode(
-                QLineEdit.EchoMode.Normal if checked else QLineEdit.EchoMode.Password
-            )
-        )
 
+        def _toggle_echo(checked: bool) -> None:
+            edit.setEchoMode(QLineEdit.EchoMode.Normal if checked else QLineEdit.EchoMode.Password)
+            toggle.setIcon(
+                make_ui_icon("eye_off" if checked else "eye", self._palette.text_secondary, 15)
+            )
+
+        toggle.toggled.connect(_toggle_echo)
         layout.addWidget(edit, 1)
         layout.addWidget(toggle, 0)
         return container, edit
+
+    def _link_style(self) -> str:
+        link_color = self._palette.accent_soft_text if self._palette.is_dark else self._palette.accent
+        return link_color
 
     def _build_bitrix_tab(self) -> QWidget:
         page = QWidget(self)
@@ -861,7 +725,6 @@ class SettingsDialog(QDialog):
         layout.setContentsMargins(10, 10, 10, 10)
         layout.setSpacing(10)
 
-        # Режим доставки
         mode_row = QHBoxLayout()
         mode_label = QLabel("Способ отправки:", page)
         mode_label.setStyleSheet("font-weight: 600;")
@@ -890,10 +753,14 @@ class SettingsDialog(QDialog):
         webhook_actions = QHBoxLayout()
         self._check_webhook_btn = QPushButton("Проверить вебхук", page)
         self._check_webhook_btn.setObjectName("secondaryBtn")
+        self._check_webhook_btn.setIcon(make_ui_icon("check", self._palette.text_secondary, 14))
+        self._check_webhook_btn.setIconSize(QSize(14, 14))
         self._check_webhook_btn.clicked.connect(self._on_check_webhook)
 
         self._load_projects_btn = QPushButton("Обновить проекты", page)
         self._load_projects_btn.setObjectName("secondaryBtn")
+        self._load_projects_btn.setIcon(make_ui_icon("refresh", self._palette.text_secondary, 14))
+        self._load_projects_btn.setIconSize(QSize(14, 14))
         self._load_projects_btn.clicked.connect(self._on_load_projects)
 
         webhook_actions.addWidget(self._check_webhook_btn)
@@ -903,14 +770,17 @@ class SettingsDialog(QDialog):
 
         self._webhook_status = QLabel("", page)
         self._webhook_status.setWordWrap(True)
-        self._webhook_status.setStyleSheet("font-size: 11px; color: #4A5568;")
+        self._set_status(self._webhook_status, "", "neutral")
         form.addRow("", self._webhook_status)
 
         self._project_combo = QComboBox(page)
         self._project_combo.addItem("Без проекта (личные входящие)", "")
         if self._config.bitrix_group_id:
             label = self._config.bitrix_group_name or f"Проект #{self._config.bitrix_group_id}"
-            self._project_combo.addItem(f"{label} (#{self._config.bitrix_group_id})", self._config.bitrix_group_id)
+            self._project_combo.addItem(
+                f"{label} (#{self._config.bitrix_group_id})",
+                self._config.bitrix_group_id,
+            )
             self._project_combo.setCurrentIndex(1)
         form.addRow("Проект по умолчанию:", self._project_combo)
 
@@ -935,7 +805,6 @@ class SettingsDialog(QDialog):
         layout.addWidget(self._attach_cb)
         layout.addWidget(self._deadline_cb)
         layout.addStretch(1)
-
         return page
 
     def _build_ai_tab(self) -> QWidget:
@@ -944,7 +813,6 @@ class SettingsDialog(QDialog):
         layout.setContentsMargins(10, 10, 10, 10)
         layout.setSpacing(10)
 
-        # Переключатель провайдера AI
         prov_row = QHBoxLayout()
         prov_label = QLabel("Провайдер AI:", page)
         prov_label.setStyleSheet("font-weight: 600;")
@@ -960,8 +828,9 @@ class SettingsDialog(QDialog):
         layout.addLayout(prov_row)
 
         self._ai_stack = QStackedWidget(page)
+        lc = self._link_style()
 
-        # --- Страница 0: Google Gemini ---
+        # Страница 0: Google Gemini
         gemini_page = QWidget(self._ai_stack)
         g_layout = QVBoxLayout(gemini_page)
         g_layout.setContentsMargins(0, 4, 0, 0)
@@ -976,7 +845,8 @@ class SettingsDialog(QDialog):
         g_form.addRow("API-ключ Gemini:", key_row)
 
         key_link = QLabel(
-            '<a href="https://aistudio.google.com/apikey">Получить бесплатный ключ в Google AI Studio ↗</a>',
+            f'<a style="color: {lc};" href="https://aistudio.google.com/apikey">'
+            "Получить бесплатный ключ в Google AI Studio ↗</a>",
             gemini_page,
         )
         key_link.setOpenExternalLinks(True)
@@ -1007,12 +877,12 @@ class SettingsDialog(QDialog):
             gemini_page,
         )
         g_note.setWordWrap(True)
-        g_note.setStyleSheet("font-size: 11px; color: #5E6E85;")
+        g_note.setStyleSheet(f"font-size: 11px; color: {self._palette.text_muted};")
         g_layout.addWidget(g_note)
         g_layout.addStretch(1)
         self._ai_stack.addWidget(gemini_page)
 
-        # --- Страница 1: OpenAI-совместимый API ---
+        # Страница 1: OpenAI-совместимый API
         openai_page = QWidget(self._ai_stack)
         o_layout = QVBoxLayout(openai_page)
         o_layout.setContentsMargins(0, 4, 0, 0)
@@ -1050,6 +920,8 @@ class SettingsDialog(QDialog):
 
         self._load_models_btn = QPushButton("Загрузить модели", openai_page)
         self._load_models_btn.setObjectName("secondaryBtn")
+        self._load_models_btn.setIcon(make_ui_icon("refresh", self._palette.text_secondary, 14))
+        self._load_models_btn.setIconSize(QSize(14, 14))
         self._load_models_btn.clicked.connect(self._on_load_openai_models)
 
         model_row.addWidget(self._openai_model_combo, 1)
@@ -1062,7 +934,7 @@ class SettingsDialog(QDialog):
 
         self._openai_status = QLabel("", openai_page)
         self._openai_status.setWordWrap(True)
-        self._openai_status.setStyleSheet("font-size: 11px; color: #4A5568;")
+        self._set_status(self._openai_status, "", "neutral")
         o_form.addRow("", self._openai_status)
 
         o_layout.addLayout(o_form)
@@ -1071,7 +943,6 @@ class SettingsDialog(QDialog):
 
         layout.addWidget(self._ai_stack)
 
-        # Общие дополнительные инструкции к промпту
         prompt_form = QFormLayout()
         self._custom_prompt_edit = QPlainTextEdit(self._config.custom_prompt_instructions, page)
         self._custom_prompt_edit.setPlaceholderText(
@@ -1091,7 +962,6 @@ class SettingsDialog(QDialog):
         self._prov_gemini.toggled.connect(
             lambda checked: self._ai_stack.setCurrentIndex(0 if checked else 1)
         )
-
         return page
 
     def _on_openai_preset_changed(self, index: int) -> None:
@@ -1111,13 +981,11 @@ class SettingsDialog(QDialog):
         api_key = self._openai_key_edit.text().strip()
         proxy = self._openai_proxy_edit.text().strip()
         if not base_url or not api_key:
-            self._openai_status.setStyleSheet("font-size: 11px; color: #B42318;")
-            self._openai_status.setText("Сначала заполните Base URL и API-ключ.")
+            self._set_status(self._openai_status, "Сначала заполните Base URL и API-ключ.", "error")
             return
 
         self._load_models_btn.setEnabled(False)
-        self._openai_status.setStyleSheet("font-size: 11px; color: #4A5568;")
-        self._openai_status.setText("Загружаю список моделей...")
+        self._set_status(self._openai_status, "Загружаю список моделей...", "neutral")
 
         self._models_worker = OpenAIModelsWorker(base_url, api_key, proxy, self)
         self._models_worker.loaded.connect(self._on_openai_models_loaded)
@@ -1132,13 +1000,11 @@ class SettingsDialog(QDialog):
             self._openai_model_combo.addItem(mid)
         if current:
             self._openai_model_combo.setCurrentText(current)
-        self._openai_status.setStyleSheet("font-size: 11px; color: #137A4B;")
-        self._openai_status.setText(f"Загружено моделей: {len(models)}.")
+        self._set_status(self._openai_status, f"Загружено моделей: {len(models)}.", "ok")
 
     def _on_openai_models_failed(self, err: str) -> None:
         self._load_models_btn.setEnabled(True)
-        self._openai_status.setStyleSheet("font-size: 11px; color: #B42318;")
-        self._openai_status.setText(err)
+        self._set_status(self._openai_status, err, "error")
 
     def _build_email_tab(self) -> QWidget:
         page = QWidget(self)
@@ -1146,13 +1012,14 @@ class SettingsDialog(QDialog):
         layout.setContentsMargins(10, 10, 10, 10)
         layout.setSpacing(10)
 
+        lc = self._link_style()
         hint = QLabel(
             "Запасной канал на случай, если вебхук временно недоступен. "
             "Письмо уходит на ваш личный адрес создания задач в Битрикс24.",
             page,
         )
         hint.setWordWrap(True)
-        hint.setStyleSheet("font-size: 11px; color: #5E6E85;")
+        hint.setStyleSheet(f"font-size: 11px; color: {self._palette.text_muted};")
         layout.addWidget(hint)
 
         form = QFormLayout()
@@ -1175,13 +1042,13 @@ class SettingsDialog(QDialog):
         form.addRow("Пароль приложения:", pwd_row)
 
         pwd_link = QLabel(
-            '<a href="https://myaccount.google.com/apppasswords">Создать пароль приложения Google ↗</a> '
-            "(нужна двухэтапная аутентификация)",
+            f'<a style="color: {lc};" href="https://myaccount.google.com/apppasswords">'
+            "Создать пароль приложения Google ↗</a> (нужна двухэтапная аутентификация)",
             page,
         )
         pwd_link.setOpenExternalLinks(True)
         pwd_link.setWordWrap(True)
-        pwd_link.setStyleSheet("font-size: 11px;")
+        pwd_link.setStyleSheet(f"font-size: 11px; color: {self._palette.text_secondary};")
         form.addRow("", pwd_link)
 
         self._smtp_host_edit = QLineEdit(self._config.smtp_host, page)
@@ -1203,12 +1070,14 @@ class SettingsDialog(QDialog):
 
         self._check_smtp_btn = QPushButton("Проверить SMTP", page)
         self._check_smtp_btn.setObjectName("secondaryBtn")
+        self._check_smtp_btn.setIcon(make_ui_icon("check", self._palette.text_secondary, 14))
+        self._check_smtp_btn.setIconSize(QSize(14, 14))
         self._check_smtp_btn.clicked.connect(self._on_check_smtp)
         form.addRow("", self._check_smtp_btn)
 
         self._smtp_status = QLabel("", page)
         self._smtp_status.setWordWrap(True)
-        self._smtp_status.setStyleSheet("font-size: 11px; color: #4A5568;")
+        self._set_status(self._smtp_status, "", "neutral")
         form.addRow("", self._smtp_status)
 
         layout.addLayout(form)
@@ -1221,9 +1090,17 @@ class SettingsDialog(QDialog):
         layout.setContentsMargins(10, 10, 10, 10)
         layout.setSpacing(10)
 
-        ver_label = QLabel(f"Текущая версия: <b>{APP_NAME} v{__version__}</b>", page)
-        ver_label.setStyleSheet("font-size: 13px; color: #0F1C2E;")
-        layout.addWidget(ver_label)
+        lc = self._link_style()
+        top_row = QHBoxLayout()
+        app_ico = QLabel(page)
+        app_ico.setPixmap(self._icon.pixmap(28, 28))
+        ver_label = QLabel(f"<b>{APP_NAME}</b>  •  версия <b>v{__version__}</b>", page)
+        ver_label.setStyleSheet(f"font-size: 13px; color: {self._palette.text};")
+        top_row.addWidget(app_ico)
+        top_row.addSpacing(4)
+        top_row.addWidget(ver_label)
+        top_row.addStretch(1)
+        layout.addLayout(top_row)
 
         info_label = QLabel(
             "Обновление скачивается из публичного репозитория GitHub (токен не нужен). "
@@ -1231,7 +1108,7 @@ class SettingsDialog(QDialog):
             page,
         )
         info_label.setWordWrap(True)
-        info_label.setStyleSheet("font-size: 11px; color: #5E6E85;")
+        info_label.setStyleSheet(f"font-size: 11px; color: {self._palette.text_muted};")
         layout.addWidget(info_label)
 
         form = QFormLayout()
@@ -1248,14 +1125,14 @@ class SettingsDialog(QDialog):
         form.addRow("Токен GitHub (необяз.):", token_row)
 
         token_link = QLabel(
-            'Если переключитесь на свой приватный форк — создайте read-only токен: '
-            '<a href="https://github.com/settings/personal-access-tokens/new">Fine-grained token ↗</a> '
-            '(<b>Contents: Read-only</b>).',
+            "Если переключитесь на приватный форк — создайте read-only токен: "
+            f'<a style="color: {lc};" href="https://github.com/settings/personal-access-tokens/new">'
+            "Fine-grained token ↗</a> (<b>Contents: Read-only</b>).",
             page,
         )
         token_link.setOpenExternalLinks(True)
         token_link.setWordWrap(True)
-        token_link.setStyleSheet("font-size: 11px; color: #4A5568;")
+        token_link.setStyleSheet(f"font-size: 11px; color: {self._palette.text_secondary};")
         form.addRow("", token_link)
 
         layout.addLayout(form)
@@ -1267,33 +1144,66 @@ class SettingsDialog(QDialog):
         actions_row = QHBoxLayout()
         self._check_update_btn = QPushButton("Проверить обновления", page)
         self._check_update_btn.setObjectName("secondaryBtn")
+        self._check_update_btn.setIcon(make_ui_icon("refresh", self._palette.text_secondary, 14))
+        self._check_update_btn.setIconSize(QSize(14, 14))
         self._check_update_btn.clicked.connect(self._on_check_updates)
 
         self._install_update_btn = QPushButton("Установить обновление", page)
         self._install_update_btn.setObjectName("primaryBtn")
+        self._install_update_btn.setIcon(make_ui_icon("update", self._palette.accent_text, 14))
+        self._install_update_btn.setIconSize(QSize(14, 14))
         self._install_update_btn.setEnabled(False)
         self._install_update_btn.clicked.connect(self._on_request_install_update)
 
+        self._shortcut_btn = QPushButton(f"Ярлык «{APP_NAME}»", page)
+        self._shortcut_btn.setObjectName("secondaryBtn")
+        self._shortcut_btn.setIcon(make_ui_icon("shortcut", self._palette.text_secondary, 14))
+        self._shortcut_btn.setIconSize(QSize(14, 14))
+        self._shortcut_btn.setToolTip(f"Создать или обновить ярлык «{APP_NAME}» на рабочем столе")
+        self._shortcut_btn.clicked.connect(self._on_refresh_shortcut)
+
         actions_row.addWidget(self._check_update_btn)
         actions_row.addWidget(self._install_update_btn)
+        actions_row.addWidget(self._shortcut_btn)
         actions_row.addStretch(1)
         layout.addLayout(actions_row)
 
         self._update_status = QLabel("", page)
         self._update_status.setWordWrap(True)
-        self._update_status.setStyleSheet("font-size: 11px; color: #4A5568;")
+        self._set_status(self._update_status, "", "neutral")
         layout.addWidget(self._update_status)
 
         layout.addStretch(1)
         return page
+
+    def _on_refresh_shortcut(self) -> None:
+        if os.name != "nt":
+            self._set_status(
+                self._update_status,
+                "Создание ярлыка на рабочем столе доступно на Windows.",
+                "neutral",
+            )
+            return
+        try:
+            create_or_update_desktop_shortcut(get_app_dir(), remove_legacy=True)
+            self._set_status(
+                self._update_status,
+                f"Ярлык «{APP_NAME}» с иконкой обновлён на рабочем столе.",
+                "ok",
+            )
+        except Exception as exc:
+            self._set_status(
+                self._update_status,
+                f"Не удалось обновить ярлык: {exc}",
+                "error",
+            )
 
     def _on_check_updates(self) -> None:
         temp_cfg = self._collect_config()
         self._check_update_btn.setEnabled(False)
         self._install_update_btn.setEnabled(False)
         self._found_update = None
-        self._update_status.setStyleSheet("font-size: 11px; color: #4A5568;")
-        self._update_status.setText("Проверяю релизы на GitHub...")
+        self._set_status(self._update_status, "Проверяю релизы на GitHub...", "neutral")
 
         self._update_check_worker = UpdateCheckWorker(temp_cfg, self)
         self._update_check_worker.checked.connect(self._on_updates_checked)
@@ -1307,21 +1217,22 @@ class SettingsDialog(QDialog):
             self._install_update_btn.setEnabled(True)
             self._install_update_btn.setText(f"Установить v{info.latest_version}")
             notes = f"\n{info.release_notes[:300]}" if info.release_notes else ""
-            self._update_status.setStyleSheet("font-size: 11px; color: #137A4B;")
-            self._update_status.setText(
-                f"Доступно обновление: v{info.latest_version} (текущая v{info.current_version}).{notes}"
+            self._set_status(
+                self._update_status,
+                f"Доступно обновление: v{info.latest_version} (текущая v{info.current_version}).{notes}",
+                "ok",
             )
         else:
             self._install_update_btn.setText("Установить обновление")
-            self._update_status.setStyleSheet("font-size: 11px; color: #137A4B;")
-            self._update_status.setText(
-                f"У вас установлена последняя версия (v{info.current_version})."
+            self._set_status(
+                self._update_status,
+                f"У вас установлена последняя версия (v{info.current_version}).",
+                "ok",
             )
 
     def _on_updates_check_failed(self, err: str) -> None:
         self._check_update_btn.setEnabled(True)
-        self._update_status.setStyleSheet("font-size: 11px; color: #B42318;")
-        self._update_status.setText(err)
+        self._set_status(self._update_status, err, "error")
 
     def _on_request_install_update(self) -> None:
         if self._found_update is None:
@@ -1334,13 +1245,11 @@ class SettingsDialog(QDialog):
     def _on_check_webhook(self) -> None:
         url = self._webhook_edit.text().strip()
         if not url:
-            self._webhook_status.setStyleSheet("font-size: 11px; color: #B42318;")
-            self._webhook_status.setText("Сначала вставьте URL входящего вебхука.")
+            self._set_status(self._webhook_status, "Сначала вставьте URL входящего вебхука.", "error")
             return
 
         self._check_webhook_btn.setEnabled(False)
-        self._webhook_status.setStyleSheet("font-size: 11px; color: #4A5568;")
-        self._webhook_status.setText("Проверяю подключение...")
+        self._set_status(self._webhook_status, "Проверяю подключение...", "neutral")
 
         self._check_worker = WebhookCheckWorker(url, self)
         self._check_worker.finished_check.connect(self._on_webhook_checked)
@@ -1349,25 +1258,24 @@ class SettingsDialog(QDialog):
 
     def _on_webhook_checked(self, result: ConnectionCheckResult) -> None:
         self._check_webhook_btn.setEnabled(True)
-        color = "#137A4B" if result.ok else "#B42318"
-        self._webhook_status.setStyleSheet(f"font-size: 11px; color: {color};")
-        self._webhook_status.setText("\n".join(result.messages))
+        self._set_status(
+            self._webhook_status,
+            "\n".join(result.messages),
+            "ok" if result.ok else "error",
+        )
 
     def _on_webhook_check_failed(self, err: str) -> None:
         self._check_webhook_btn.setEnabled(True)
-        self._webhook_status.setStyleSheet("font-size: 11px; color: #B42318;")
-        self._webhook_status.setText(err)
+        self._set_status(self._webhook_status, err, "error")
 
     def _on_load_projects(self) -> None:
         url = self._webhook_edit.text().strip()
         if not url:
-            self._webhook_status.setStyleSheet("font-size: 11px; color: #B42318;")
-            self._webhook_status.setText("Сначала вставьте URL входящего вебхука.")
+            self._set_status(self._webhook_status, "Сначала вставьте URL входящего вебхука.", "error")
             return
 
         self._load_projects_btn.setEnabled(False)
-        self._webhook_status.setStyleSheet("font-size: 11px; color: #4A5568;")
-        self._webhook_status.setText("Загружаю список проектов...")
+        self._set_status(self._webhook_status, "Загружаю список проектов...", "neutral")
 
         self._projects_worker = ProjectsLoadWorker(url, self)
         self._projects_worker.loaded.connect(self._on_projects_loaded)
@@ -1385,19 +1293,16 @@ class SettingsDialog(QDialog):
             if str(gid) == str(selected_gid):
                 target_index = idx
         self._project_combo.setCurrentIndex(target_index)
-        self._webhook_status.setStyleSheet("font-size: 11px; color: #137A4B;")
-        self._webhook_status.setText(f"Проекты обновлены (найдено: {len(projects)}).")
+        self._set_status(self._webhook_status, f"Проекты обновлены (найдено: {len(projects)}).", "ok")
 
     def _on_projects_failed(self, err: str) -> None:
         self._load_projects_btn.setEnabled(True)
-        self._webhook_status.setStyleSheet("font-size: 11px; color: #B42318;")
-        self._webhook_status.setText(f"Не удалось загрузить проекты: {err}")
+        self._set_status(self._webhook_status, f"Не удалось загрузить проекты: {err}", "error")
 
     def _on_check_smtp(self) -> None:
         temp_cfg = self._collect_config()
         self._check_smtp_btn.setEnabled(False)
-        self._smtp_status.setStyleSheet("font-size: 11px; color: #4A5568;")
-        self._smtp_status.setText("Проверяю SMTP...")
+        self._set_status(self._smtp_status, "Проверяю SMTP...", "neutral")
 
         self._smtp_worker = SmtpCheckWorker(temp_cfg, self)
         self._smtp_worker.succeeded.connect(self._on_smtp_ok)
@@ -1406,13 +1311,11 @@ class SettingsDialog(QDialog):
 
     def _on_smtp_ok(self, msg: str) -> None:
         self._check_smtp_btn.setEnabled(True)
-        self._smtp_status.setStyleSheet("font-size: 11px; color: #137A4B;")
-        self._smtp_status.setText(msg)
+        self._set_status(self._smtp_status, msg, "ok")
 
     def _on_smtp_fail(self, err: str) -> None:
         self._check_smtp_btn.setEnabled(True)
-        self._smtp_status.setStyleSheet("font-size: 11px; color: #B42318;")
-        self._smtp_status.setText(err)
+        self._set_status(self._smtp_status, err, "error")
 
     def _collect_config(self) -> AppConfig:
         group_id = str(self._project_combo.currentData() or "").strip()
@@ -1420,7 +1323,7 @@ class SettingsDialog(QDialog):
         if group_id:
             text = self._project_combo.currentText()
             marker = f" (#{group_id})"
-            group_name = text[:-len(marker)].strip() if text.endswith(marker) else text
+            group_name = text[: -len(marker)].strip() if text.endswith(marker) else text
 
         return self._config.model_copy(
             update={
@@ -1452,6 +1355,7 @@ class SettingsDialog(QDialog):
                 "update_repo": self._update_repo_edit.text().strip() or DEFAULT_UPDATE_REPO,
                 "github_token": self._gh_token_edit.text().strip(),
                 "auto_check_updates": self._auto_update_cb.isChecked(),
+                "theme_mode": str(self._theme_combo.currentData() or "system"),
                 "minimize_to_tray": self._tray_cb.isChecked(),
                 "show_notifications": self._notif_cb.isChecked(),
             }
@@ -1487,8 +1391,73 @@ class SettingsDialog(QDialog):
         super().done(result)
 
 
+class RecentTaskCard(QFrame):
+    """Карточка последней созданной задачи без обрезания текста и с тёмной/светлой темой."""
+
+    def __init__(
+        self,
+        result: TaskResult,
+        palette: ThemePalette,
+        parent: Optional[QWidget] = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setObjectName("recentCard")
+        self._result = result
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(12, 10, 12, 10)
+        layout.setSpacing(8)
+
+        safe_title = html.escape(result.title)
+        self._title_lbl = QLabel(f"<b>{safe_title}</b>", self)
+        self._title_lbl.setWordWrap(True)
+        self._title_lbl.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        layout.addWidget(self._title_lbl)
+
+        footer = QHBoxLayout()
+        footer.setContentsMargins(0, 0, 0, 0)
+        footer.setSpacing(8)
+
+        meta_parts = [result.created_at, "Вебхук" if result.mode == "webhook" else "Почта"]
+        if result.warnings:
+            meta_parts.append("без вложения")
+        self._meta_lbl = QLabel(" • ".join(meta_parts), self)
+        footer.addWidget(self._meta_lbl, 1)
+
+        self._open_btn: Optional[QPushButton] = None
+        self._email_badge: Optional[QLabel] = None
+        if result.task_url and result.task_id:
+            self._open_btn = QPushButton(f"Открыть #{result.task_id}", self)
+            self._open_btn.setObjectName("secondaryBtn")
+            self._open_btn.setIconSize(QSize(13, 13))
+            self._open_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            self._open_btn.clicked.connect(
+                lambda _checked=False, url=result.task_url: QDesktopServices.openUrl(QUrl(url))
+            )
+            footer.addWidget(self._open_btn, 0)
+        elif result.mode == "email":
+            self._email_badge = QLabel("Отправлено", self)
+            footer.addWidget(self._email_badge, 0)
+
+        layout.addLayout(footer)
+        self.apply_theme(palette)
+
+    def apply_theme(self, palette: ThemePalette) -> None:
+        self._title_lbl.setStyleSheet(f"font-size: 12.5px; color: {palette.text};")
+        self._meta_lbl.setStyleSheet(f"font-size: 11px; color: {palette.text_muted};")
+        if self._open_btn is not None:
+            self._open_btn.setIcon(make_ui_icon("external", palette.text_secondary, 13))
+        if self._email_badge is not None:
+            self._email_badge.setStyleSheet(
+                f"font-size: 11px; font-weight: 600; color: {palette.success}; "
+                f"background-color: {palette.success_soft_bg}; "
+                f"border: 1px solid {palette.success_soft_border}; "
+                "border-radius: 6px; padding: 2px 8px;"
+            )
+
+
 class MainWindow(QMainWindow):
-    """Компактное главное окно BitrixSnap."""
+    """Стандартное окно «Задачника» в стиле Windows 11 Fluent."""
 
     def __init__(self, app_icon: QIcon) -> None:
         super().__init__()
@@ -1500,11 +1469,26 @@ class MainWindow(QMainWindow):
         self._available_update: Optional[UpdateInfo] = None
         self._is_quitting = False
         self._tray_hint_shown = False
+        self._status_kind: Literal["neutral", "success", "error"] = "neutral"
+        self._recent_cards: list[RecentTaskCard] = []
+
+        # Одноразовая миграция со старого мини-окна v1.1.0 на стандартное окно v1.2.0
+        if self._config.layout_version < LAYOUT_VERSION:
+            self._config.always_on_top = False
+            self._config.window_geometry_b64 = ""
+            self._config.layout_version = LAYOUT_VERSION
+            try:
+                save_config(self._config)
+            except OSError:
+                pass
+
+        self._is_dark = resolve_is_dark(self._config.theme_mode, _detect_qt_dark())
+        self._palette = get_palette(self._is_dark)
 
         self.setWindowTitle(APP_NAME)
         self.setWindowIcon(app_icon)
-        self.resize(430, 560)
-        self.setMinimumSize(380, 480)
+        self.resize(780, 620)
+        self.setMinimumSize(640, 500)
 
         self._restore_geometry()
         self._apply_always_on_top(self._config.always_on_top, initial=True)
@@ -1512,130 +1496,262 @@ class MainWindow(QMainWindow):
         self._build_ui()
         self._setup_shortcuts()
         self._setup_tray()
-        self._refresh_mode_badge()
+        self._apply_theme(self._is_dark)
+        self._connect_system_theme_signal()
+
         QTimer.singleShot(1800, self._check_updates_silently)
+
+    def _connect_system_theme_signal(self) -> None:
+        app = QApplication.instance()
+        if app is None:
+            return
+        hints = app.styleHints()
+        if hasattr(hints, "colorSchemeChanged"):
+            hints.colorSchemeChanged.connect(self._on_system_theme_changed)
+
+    def _on_system_theme_changed(self, scheme=None) -> None:
+        if self._config.theme_mode != "system":
+            return
+        qt_dark: Optional[bool] = None
+        if scheme is not None and hasattr(Qt, "ColorScheme"):
+            if scheme == Qt.ColorScheme.Dark:
+                qt_dark = True
+            elif scheme == Qt.ColorScheme.Light:
+                qt_dark = False
+        is_dark = resolve_is_dark("system", qt_dark)
+        self._apply_theme(is_dark)
+
+    def _apply_theme(self, is_dark: bool) -> None:
+        self._is_dark = is_dark
+        self._palette = get_palette(is_dark)
+        p = self._palette
+
+        app = QApplication.instance()
+        if app is not None:
+            app.setStyleSheet(build_stylesheet(p))
+
+        self._drop_zone.apply_theme(p)
+        self._new_task_icon_lbl.setPixmap(
+            make_ui_icon("camera", p.accent_soft_text if p.is_dark else p.accent, 16).pixmap(16, 16)
+        )
+        self._recent_icon_lbl.setPixmap(
+            make_ui_icon("list", p.accent_soft_text if p.is_dark else p.accent, 16).pixmap(16, 16)
+        )
+        self._paste_btn.setIcon(make_ui_icon("clipboard", p.text_secondary, 15))
+        self._browse_btn.setIcon(make_ui_icon("folder", p.text_secondary, 15))
+        self._send_btn.setIcon(make_ui_icon("send", p.accent_text, 15))
+        self._update_btn.setIcon(make_ui_icon("update", "#FFFFFF", 13))
+        self._pin_btn.setIcon(
+            make_ui_icon("pin", p.accent_soft_text if self._pin_btn.isChecked() else p.text_secondary, 14)
+        )
+        self._settings_btn.setIcon(make_ui_icon("settings", p.text_secondary, 14))
+        self._recent_empty.setStyleSheet(f"font-size: 12px; color: {p.text_muted}; padding: 14px 4px;")
+
+        self._refresh_mode_badge()
+        self._refresh_status_style()
+        for card in self._recent_cards:
+            card.apply_theme(p)
+        self._refresh_tray_menu_icons()
+
+        if self.isVisible():
+            apply_windows_titlebar_theme(int(self.winId()), p.is_dark)
+
+    def showEvent(self, event) -> None:  # type: ignore[override]
+        super().showEvent(event)
+        apply_windows_titlebar_theme(int(self.winId()), self._is_dark)
 
     def _build_ui(self) -> None:
         central = QWidget(self)
         self.setCentralWidget(central)
-        layout = QVBoxLayout(central)
-        layout.setContentsMargins(14, 12, 14, 12)
-        layout.setSpacing(10)
+        outer = QVBoxLayout(central)
+        outer.setContentsMargins(18, 14, 18, 16)
+        outer.setSpacing(14)
 
-        # Заголовок
+        # --- Верхняя шапка окна ---
         header = QHBoxLayout()
-        header.setSpacing(6)
+        header.setSpacing(8)
+
+        app_icon_lbl = QLabel(central)
+        app_icon_lbl.setPixmap(self._icon.pixmap(24, 24))
+        app_icon_lbl.setFixedSize(26, 26)
+        app_icon_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
 
         title = QLabel(APP_NAME, central)
         title.setObjectName("headerTitle")
 
+        ver_pill = QLabel(f"v{__version__}", central)
+        ver_pill.setObjectName("versionPill")
+
         self._mode_badge = QPushButton("", central)
+        self._mode_badge.setIconSize(QSize(13, 13))
         self._mode_badge.setCursor(Qt.CursorShape.PointingHandCursor)
         self._mode_badge.setToolTip("Нажмите, чтобы открыть настройки")
         self._mode_badge.clicked.connect(lambda: self.open_settings())
 
-        self._update_btn = QPushButton("⬇ Обновить", central)
+        self._update_btn = QPushButton("Обновить", central)
         self._update_btn.setObjectName("updateBtn")
+        self._update_btn.setIconSize(QSize(13, 13))
         self._update_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._update_btn.setToolTip("Доступна новая версия BitrixSnap")
+        self._update_btn.setToolTip(f"Доступна новая версия «{APP_NAME}»")
         self._update_btn.setVisible(False)
         self._update_btn.clicked.connect(self._on_update_button_clicked)
 
-        self._pin_btn = QToolButton(central)
-        self._pin_btn.setObjectName("iconBtn")
-        self._pin_btn.setText("📌")
+        self._pin_btn = QPushButton("Поверх окон", central)
+        self._pin_btn.setObjectName("headerActionBtn")
         self._pin_btn.setCheckable(True)
         self._pin_btn.setChecked(self._config.always_on_top)
-        self._pin_btn.setToolTip("Поверх всех окон")
+        self._pin_btn.setIconSize(QSize(14, 14))
         self._pin_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._pin_btn.toggled.connect(self._on_pin_toggled)
 
-        settings_btn = QToolButton(central)
-        settings_btn.setObjectName("iconBtn")
-        settings_btn.setText("⚙")
-        settings_btn.setToolTip("Настройки")
-        settings_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        settings_btn.clicked.connect(lambda: self.open_settings())
+        self._settings_btn = QPushButton("Настройки", central)
+        self._settings_btn.setObjectName("headerActionBtn")
+        self._settings_btn.setIconSize(QSize(14, 14))
+        self._settings_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._settings_btn.clicked.connect(lambda: self.open_settings())
 
+        header.addWidget(app_icon_lbl)
         header.addWidget(title)
+        header.addWidget(ver_pill)
+        header.addSpacing(4)
         header.addWidget(self._mode_badge)
         header.addWidget(self._update_btn)
         header.addStretch(1)
         header.addWidget(self._pin_btn)
-        header.addWidget(settings_btn)
-        layout.addLayout(header)
+        header.addWidget(self._settings_btn)
+        outer.addLayout(header)
 
-        # Зона скриншота
-        self._drop_zone = DropZoneWidget(central)
+        # --- Основная двухколоночная область ---
+        columns = QHBoxLayout()
+        columns.setSpacing(14)
+
+        # Левая колонка: создание задачи по скриншоту
+        left_card = QFrame(central)
+        left_card.setObjectName("panelCard")
+        left_layout = QVBoxLayout(left_card)
+        left_layout.setContentsMargins(16, 14, 16, 16)
+        left_layout.setSpacing(11)
+
+        left_title_row = QHBoxLayout()
+        left_title_row.setSpacing(7)
+        self._new_task_icon_lbl = QLabel(left_card)
+        left_title = QLabel("Новая задача по скриншоту", left_card)
+        left_title.setObjectName("sectionTitle")
+        left_title_row.addWidget(self._new_task_icon_lbl)
+        left_title_row.addWidget(left_title)
+        left_title_row.addStretch(1)
+        left_layout.addLayout(left_title_row)
+
+        self._drop_zone = DropZoneWidget(self._palette, left_card)
         self._drop_zone.image_selected.connect(self._on_image_ready)
         self._drop_zone.image_error.connect(self._show_error_status)
         self._drop_zone.cleared.connect(self._update_send_button)
-        layout.addWidget(self._drop_zone)
+        left_layout.addWidget(self._drop_zone, 1)
 
-        # Быстрая кнопка вставки из буфера
-        paste_row = QHBoxLayout()
-        self._paste_btn = QPushButton("Вставить из буфера (Ctrl+V)", central)
+        btn_row = QHBoxLayout()
+        btn_row.setSpacing(8)
+        self._paste_btn = QPushButton("Вставить из буфера (Ctrl+V)", left_card)
         self._paste_btn.setObjectName("secondaryBtn")
+        self._paste_btn.setIconSize(QSize(15, 15))
         self._paste_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._paste_btn.clicked.connect(lambda: self.paste_from_clipboard(force_send=False))
-        paste_row.addWidget(self._paste_btn)
-        layout.addLayout(paste_row)
 
-        # Короткий комментарий
-        self._comment_edit = CommentEdit(central)
+        self._browse_btn = QPushButton("Выбрать файл", left_card)
+        self._browse_btn.setObjectName("secondaryBtn")
+        self._browse_btn.setIconSize(QSize(15, 15))
+        self._browse_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._browse_btn.clicked.connect(self._drop_zone.browse_file)
+
+        btn_row.addWidget(self._paste_btn, 1)
+        btn_row.addWidget(self._browse_btn, 0)
+        left_layout.addLayout(btn_row)
+
+        self._comment_edit = CommentEdit(left_card)
         self._comment_edit.setPlaceholderText(
             "Короткий комментарий (необязательно). Ctrl+Enter — отправить"
         )
-        self._comment_edit.setFixedHeight(58)
+        self._comment_edit.setFixedHeight(74)
         self._comment_edit.send_requested.connect(self.send_current)
         self._comment_edit.image_pasted.connect(self._accept_pasted_image)
         self._comment_edit.image_error.connect(self._show_error_status)
-        layout.addWidget(self._comment_edit)
+        left_layout.addWidget(self._comment_edit)
 
-        # Чекбокс автоотправки и кнопка отправки
         self._auto_send_cb = QCheckBox(
-            "Автоотправка сразу при вставке / перетаскивании", central
+            "Автоотправка сразу при вставке / перетаскивании", left_card
         )
         self._auto_send_cb.setChecked(self._config.auto_send_on_paste)
         self._auto_send_cb.toggled.connect(self._on_auto_send_toggled)
-        layout.addWidget(self._auto_send_cb)
+        left_layout.addWidget(self._auto_send_cb)
 
-        self._send_btn = QPushButton("Отправить во входящие", central)
+        self._send_btn = QPushButton("Отправить во входящие", left_card)
         self._send_btn.setObjectName("primaryBtn")
+        self._send_btn.setIconSize(QSize(15, 15))
         self._send_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._send_btn.setEnabled(False)
         self._send_btn.clicked.connect(self.send_current)
-        layout.addWidget(self._send_btn)
+        left_layout.addWidget(self._send_btn)
 
-        # Индикатор прогресса и строка статуса
-        self._progress_bar = QProgressBar(central)
+        self._progress_bar = QProgressBar(left_card)
         self._progress_bar.setRange(0, 0)
         self._progress_bar.setVisible(False)
-        layout.addWidget(self._progress_bar)
+        left_layout.addWidget(self._progress_bar)
 
-        self._status_label = QLabel("Готово. Сделайте скриншот и нажмите Ctrl+V.", central)
+        self._status_label = QLabel("Готово. Сделайте скриншот (Win+Shift+S) и нажмите Ctrl+V.", left_card)
         self._status_label.setWordWrap(True)
-        self._status_label.setStyleSheet("font-size: 12px; color: #56657B;")
-        layout.addWidget(self._status_label)
+        left_layout.addWidget(self._status_label)
 
-        # Список последних отправленных задач
-        recent_header = QLabel("Последние задачи", central)
-        recent_header.setStyleSheet("font-size: 11px; font-weight: 600; color: #6B7A90; margin-top: 4px;")
-        layout.addWidget(recent_header)
+        columns.addWidget(left_card, 3)
 
-        scroll = QScrollArea(central)
+        # Правая колонка: последние отправленные задачи
+        right_card = QFrame(central)
+        right_card.setObjectName("panelCard")
+        right_card.setMinimumWidth(275)
+        right_layout = QVBoxLayout(right_card)
+        right_layout.setContentsMargins(14, 14, 14, 14)
+        right_layout.setSpacing(10)
+
+        right_header = QHBoxLayout()
+        right_header.setSpacing(7)
+        self._recent_icon_lbl = QLabel(right_card)
+        recent_title = QLabel("Последние задачи", right_card)
+        recent_title.setObjectName("sectionTitle")
+        self._count_badge = QLabel("0", right_card)
+        self._count_badge.setObjectName("countBadge")
+        right_header.addWidget(self._recent_icon_lbl)
+        right_header.addWidget(recent_title)
+        right_header.addStretch(1)
+        right_header.addWidget(self._count_badge)
+        right_layout.addLayout(right_header)
+
+        scroll = QScrollArea(right_card)
         scroll.setObjectName("recentScroll")
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
         scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        scroll.viewport().setObjectName("recentViewport")
+        scroll.viewport().setAutoFillBackground(False)
+
         self._recent_container = QWidget(scroll)
+        self._recent_container.setObjectName("recentContainer")
+        self._recent_container.setAutoFillBackground(False)
         self._recent_layout = QVBoxLayout(self._recent_container)
-        self._recent_layout.setContentsMargins(0, 0, 2, 0)
-        self._recent_layout.setSpacing(6)
-        self._recent_empty = QLabel("Пока нет отправленных задач в этой сессии.", self._recent_container)
-        self._recent_empty.setStyleSheet("font-size: 11px; color: #8A98AC; padding: 6px 2px;")
+        self._recent_layout.setContentsMargins(0, 0, 4, 0)
+        self._recent_layout.setSpacing(9)
+
+        self._recent_empty = QLabel(
+            "В этой сессии пока нет отправленных задач.\n\n"
+            "Сделайте скриншот и нажмите Ctrl+V — задача появится здесь со ссылкой.",
+            self._recent_container,
+        )
+        self._recent_empty.setWordWrap(True)
+        self._recent_empty.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
         self._recent_layout.addWidget(self._recent_empty)
         self._recent_layout.addStretch(1)
         scroll.setWidget(self._recent_container)
-        layout.addWidget(scroll, 1)
+        right_layout.addWidget(scroll, 1)
+
+        columns.addWidget(right_card, 2)
+        outer.addLayout(columns, 1)
 
     def _setup_shortcuts(self) -> None:
         paste_shortcut = QShortcut(QKeySequence.StandardKey.Paste, self)
@@ -1658,37 +1774,43 @@ class MainWindow(QMainWindow):
         self._tray = QSystemTrayIcon(self._icon, self)
         self._tray.setToolTip(f"{APP_NAME} v{__version__}")
 
-        menu = self._tray_menu = self._build_tray_menu()
+        menu = QMenu(self)
+        self._act_open = QAction(f"Открыть {APP_NAME}", self)
+        self._act_open.triggered.connect(self.restore_window)
+
+        self._act_paste_send = QAction("Вставить из буфера и отправить", self)
+        self._act_paste_send.triggered.connect(lambda: self.paste_from_clipboard(force_send=True))
+
+        self._act_settings = QAction("Настройки", self)
+        self._act_settings.triggered.connect(lambda: (self.restore_window(), self.open_settings()))
+
+        self._act_check_update = QAction("Проверить обновления", self)
+        self._act_check_update.triggered.connect(lambda: (self.restore_window(), self.open_settings(tab_index=3)))
+
+        self._act_quit = QAction("Выход", self)
+        self._act_quit.triggered.connect(self.quit_app)
+
+        menu.addAction(self._act_open)
+        menu.addAction(self._act_paste_send)
+        menu.addAction(self._act_settings)
+        menu.addAction(self._act_check_update)
+        menu.addSeparator()
+        menu.addAction(self._act_quit)
+
+        self._tray_menu = menu
         self._tray.setContextMenu(menu)
         self._tray.activated.connect(self._on_tray_activated)
         self._tray.show()
 
-    def _build_tray_menu(self):
-        from PySide6.QtWidgets import QMenu
-
-        menu = QMenu(self)
-        act_open = QAction("Открыть", self)
-        act_open.triggered.connect(self.restore_window)
-
-        act_paste_send = QAction("Вставить из буфера и отправить", self)
-        act_paste_send.triggered.connect(lambda: self.paste_from_clipboard(force_send=True))
-
-        act_settings = QAction("Настройки", self)
-        act_settings.triggered.connect(lambda: (self.restore_window(), self.open_settings()))
-
-        act_check_update = QAction("Проверить обновления", self)
-        act_check_update.triggered.connect(lambda: (self.restore_window(), self.open_settings(tab_index=3)))
-
-        act_quit = QAction("Выход", self)
-        act_quit.triggered.connect(self.quit_app)
-
-        menu.addAction(act_open)
-        menu.addAction(act_paste_send)
-        menu.addAction(act_settings)
-        menu.addAction(act_check_update)
-        menu.addSeparator()
-        menu.addAction(act_quit)
-        return menu
+    def _refresh_tray_menu_icons(self) -> None:
+        if self._tray is None:
+            return
+        c = self._palette.text_secondary
+        self._act_open.setIcon(make_ui_icon("open_window", c, 15))
+        self._act_paste_send.setIcon(make_ui_icon("clipboard", c, 15))
+        self._act_settings.setIcon(make_ui_icon("settings", c, 15))
+        self._act_check_update.setIcon(make_ui_icon("update", c, 15))
+        self._act_quit.setIcon(make_ui_icon("quit", c, 15))
 
     def _on_tray_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:
         if reason in (
@@ -1701,6 +1823,7 @@ class MainWindow(QMainWindow):
         self.showNormal()
         self.raise_()
         self.activateWindow()
+        apply_windows_titlebar_theme(int(self.winId()), self._is_dark)
 
     def quit_app(self) -> None:
         self._is_quitting = True
@@ -1717,9 +1840,11 @@ class MainWindow(QMainWindow):
         if not b64:
             return
         try:
-            self.restoreGeometry(QByteArray(base64.b64decode(b64)))
+            ok = self.restoreGeometry(QByteArray(base64.b64decode(b64)))
+            if not ok or self.width() < 620 or self.height() < 500:
+                self.resize(780, 620)
         except Exception:
-            pass
+            self.resize(780, 620)
 
     def _save_geometry(self) -> None:
         raw = bytes(self.saveGeometry().data())
@@ -1734,10 +1859,18 @@ class MainWindow(QMainWindow):
         self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, enabled)
         if not initial and was_visible:
             self.show()
+            apply_windows_titlebar_theme(int(self.winId()), self._is_dark)
 
     def _on_pin_toggled(self, checked: bool) -> None:
         self._config.always_on_top = checked
         save_config(self._config)
+        self._pin_btn.setIcon(
+            make_ui_icon(
+                "pin",
+                self._palette.accent_soft_text if checked else self._palette.text_secondary,
+                14,
+            )
+        )
         self._apply_always_on_top(checked)
 
     def _on_auto_send_toggled(self, checked: bool) -> None:
@@ -1746,15 +1879,19 @@ class MainWindow(QMainWindow):
 
     def _refresh_mode_badge(self) -> None:
         missing = validate_ready_for_send(self._config)
+        p = self._palette
         if missing:
             self._mode_badge.setObjectName("modeBadgeWarn")
             self._mode_badge.setText("Нужна настройка")
+            self._mode_badge.setIcon(make_ui_icon("warning", p.warn_text, 13))
         elif self._config.delivery_mode == "webhook":
             self._mode_badge.setObjectName("modeBadgeOk")
             self._mode_badge.setText("Вебхук")
+            self._mode_badge.setIcon(make_ui_icon("webhook", p.accent_soft_text, 13))
         else:
             self._mode_badge.setObjectName("modeBadgeEmail")
             self._mode_badge.setText("Почта")
+            self._mode_badge.setIcon(make_ui_icon("mail", p.success, 13))
         self._mode_badge.style().unpolish(self._mode_badge)
         self._mode_badge.style().polish(self._mode_badge)
 
@@ -1816,16 +1953,28 @@ class MainWindow(QMainWindow):
         has_image = self._drop_zone.current_image() is not None
         self._send_btn.setEnabled(has_image and not self._is_busy())
 
+    def _refresh_status_style(self) -> None:
+        p = self._palette
+        if self._status_kind == "success":
+            self._status_label.setStyleSheet(f"font-size: 12px; color: {p.success}; font-weight: 500;")
+        elif self._status_kind == "error":
+            self._status_label.setStyleSheet(f"font-size: 12px; color: {p.danger};")
+        else:
+            self._status_label.setStyleSheet(f"font-size: 12px; color: {p.text_secondary};")
+
     def _show_neutral_status(self, text: str) -> None:
-        self._status_label.setStyleSheet("font-size: 12px; color: #56657B;")
+        self._status_kind = "neutral"
+        self._refresh_status_style()
         self._status_label.setText(text)
 
     def _show_success_status(self, text: str) -> None:
-        self._status_label.setStyleSheet("font-size: 12px; color: #137A4B; font-weight: 500;")
+        self._status_kind = "success"
+        self._refresh_status_style()
         self._status_label.setText(text)
 
     def _show_error_status(self, text: str) -> None:
-        self._status_label.setStyleSheet("font-size: 12px; color: #B42318;")
+        self._status_kind = "error"
+        self._refresh_status_style()
         self._status_label.setText(text)
 
     def _check_updates_silently(self) -> None:
@@ -1849,7 +1998,7 @@ class MainWindow(QMainWindow):
             return
 
         self._available_update = info
-        self._update_btn.setText(f"⬇ Обновить v{info.latest_version}")
+        self._update_btn.setText(f"Обновить v{info.latest_version}")
         self._update_btn.setToolTip(
             f"Доступна новая версия {info.latest_version} (текущая {info.current_version}). "
             "Нажмите для установки без потери настроек."
@@ -1858,7 +2007,7 @@ class MainWindow(QMainWindow):
         if self._tray is not None and self._config.show_notifications:
             self._tray.showMessage(
                 f"{APP_NAME} — доступно обновление v{info.latest_version}",
-                "Нажмите «⬇ Обновить» в окне программы. Настройки сохранятся.",
+                "Нажмите «Обновить» в окне программы. Настройки сохранятся.",
                 QSystemTrayIcon.MessageIcon.Information,
                 4500,
             )
@@ -1880,7 +2029,7 @@ class MainWindow(QMainWindow):
 
         answer = QMessageBox.question(
             self,
-            f"Обновление {APP_NAME}",
+            f"Обновление — {APP_NAME}",
             f"Доступна новая версия: v{info.latest_version} (установлена v{info.current_version})."
             f"{details}\n\n"
             "Все ваши настройки, ключи и .venv сохранятся автоматически.\n"
@@ -1933,16 +2082,17 @@ class MainWindow(QMainWindow):
         self._show_error_status(f"Ошибка обновления: {err}")
 
     def open_settings(self, tab_index: Optional[int] = None) -> None:
-        dialog = SettingsDialog(self._config, self)
+        dialog = SettingsDialog(self._config, self._icon, self._palette, self)
         if tab_index is not None:
             dialog.open_tab(tab_index)
         if dialog.exec() == QDialog.DialogCode.Accepted:
             self._config = dialog.updated_config()
-            self._refresh_mode_badge()
+            new_dark = resolve_is_dark(self._config.theme_mode, _detect_qt_dark())
+            self._apply_theme(new_dark)
             pending = dialog.pending_update()
             if pending is not None:
                 self._available_update = pending
-                self._update_btn.setText(f"⬇ Обновить v{pending.latest_version}")
+                self._update_btn.setText(f"Обновить v{pending.latest_version}")
                 self._update_btn.setVisible(True)
                 self._start_update_flow(pending)
                 return
@@ -1982,6 +2132,7 @@ class MainWindow(QMainWindow):
     def _set_sending_state(self, busy: bool, status_text: str = "") -> None:
         self._progress_bar.setVisible(busy)
         self._paste_btn.setEnabled(not busy)
+        self._browse_btn.setEnabled(not busy)
         self._drop_zone.setEnabled(not busy)
         self._comment_edit.setEnabled(not busy)
         self._update_send_button()
@@ -2019,7 +2170,6 @@ class MainWindow(QMainWindow):
 
     def _on_send_failed(self, err: str) -> None:
         self._set_sending_state(False)
-        # Скриншот и комментарий сохраняются, чтобы пользователь мог повторить отправку
         self._show_error_status(err)
         if self._tray is not None and self._config.show_notifications and not self.isActiveWindow():
             self._tray.showMessage(
@@ -2033,55 +2183,17 @@ class MainWindow(QMainWindow):
         if self._recent_empty.isVisible():
             self._recent_empty.setVisible(False)
 
-        card = QFrame(self._recent_container)
-        card.setObjectName("recentCard")
-        card_layout = QHBoxLayout(card)
-        card_layout.setContentsMargins(10, 8, 10, 8)
-        card_layout.setSpacing(8)
-
-        text_box = QVBoxLayout()
-        text_box.setSpacing(2)
-
-        safe_title = html.escape(result.title)
-        title_lbl = QLabel(f"<b>{safe_title}</b>", card)
-        title_lbl.setWordWrap(True)
-        title_lbl.setStyleSheet("font-size: 12px; color: #1B2430;")
-
-        meta_parts = [result.created_at]
-        meta_parts.append("Вебхук" if result.mode == "webhook" else "Почта")
-        if result.warnings:
-            meta_parts.append("без вложения")
-        meta_lbl = QLabel(" • ".join(meta_parts), card)
-        meta_lbl.setStyleSheet("font-size: 10px; color: #6B7A90;")
-
-        text_box.addWidget(title_lbl)
-        text_box.addWidget(meta_lbl)
-        card_layout.addLayout(text_box, 1)
-
-        if result.task_url and result.task_id:
-            open_btn = QPushButton(f"Открыть #{result.task_id} ↗", card)
-            open_btn.setObjectName("secondaryBtn")
-            open_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-            open_btn.clicked.connect(
-                lambda _checked=False, url=result.task_url: QDesktopServices.openUrl(QUrl(url))
-            )
-            card_layout.addWidget(open_btn, 0)
-        elif result.mode == "email":
-            badge = QLabel("Письмо ✓", card)
-            badge.setStyleSheet(
-                "font-size: 11px; color: #137A4B; background-color: #E6F6EF; "
-                "border-radius: 6px; padding: 3px 7px;"
-            )
-            card_layout.addWidget(badge, 0)
-
+        card = RecentTaskCard(result, self._palette, self._recent_container)
+        self._recent_cards.insert(0, card)
         self._recent_layout.insertWidget(0, card)
 
-        # Храним последние 12 карточек
-        while self._recent_layout.count() > 14:
-            item = self._recent_layout.takeAt(12)
-            widget = item.widget()
-            if widget is not None and widget is not self._recent_empty:
-                widget.deleteLater()
+        # Храним последние 20 карточек
+        while len(self._recent_cards) > 20:
+            old = self._recent_cards.pop()
+            self._recent_layout.removeWidget(old)
+            old.deleteLater()
+
+        self._count_badge.setText(str(len(self._recent_cards)))
 
     def closeEvent(self, event) -> None:  # type: ignore[override]
         self._save_geometry()
@@ -2098,8 +2210,9 @@ class MainWindow(QMainWindow):
                 )
             return
 
-        if self._send_worker is not None and self._send_worker.isRunning():
-            self._send_worker.wait(2000)
+        for worker in (self._send_worker, self._update_check_worker, self._update_download_worker):
+            if worker is not None and worker.isRunning():
+                worker.wait(2000)
         if self._tray is not None:
             self._tray.hide()
         event.accept()
@@ -2109,11 +2222,11 @@ def run() -> int:
     """Точка входа графического приложения."""
     app = QApplication(sys.argv)
     app.setApplicationName(APP_NAME)
+    app.setApplicationDisplayName(APP_NAME)
     app.setApplicationVersion(__version__)
     app.setQuitOnLastWindowClosed(False)
-    app.setStyleSheet(STYLESHEET)
 
-    icon = build_app_icon(64)
+    icon = load_app_icon()
     app.setWindowIcon(icon)
 
     window = MainWindow(icon)
