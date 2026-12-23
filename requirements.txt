@@ -1,0 +1,7 @@
+PySide6-Essentials>=6.7.0
+google-genai>=3.8.0
+pydantic>=2.7.0
+Pillow>=10.3.0
+requests>=2.32.0
+pysocks>=1.7.1
+socksio>=1.0.0

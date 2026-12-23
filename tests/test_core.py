@@ -1,0 +1,665 @@
+"""Юнит-тесты BitrixSnap (config, image_utils, ai_analyzer, bitrix_webhook, email_sender, updater, pipeline)."""
+
+from __future__ import annotations
+
+import base64
+import io
+import json
+import sys
+import zipfile
+from datetime import datetime
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
+
+import pytest
+import requests
+from PIL import Image
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from bitrix_snap import (
+    __version__,
+    ai_analyzer,
+    bitrix_webhook,
+    config,
+    email_sender,
+    image_utils,
+    pipeline,
+    updater,
+)
+
+
+def _make_png_bytes(width: int = 120, height: int = 80, color=(20, 120, 220)) -> bytes:
+    img = Image.new("RGB", (width, height), color)
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def _make_rgba_bytes(width: int = 100, height: int = 100) -> bytes:
+    img = Image.new("RGBA", (width, height), (255, 0, 0, 128))
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def _make_zip_bytes(entries: dict[str, bytes]) -> bytes:
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for name, data in entries.items():
+            zf.writestr(name, data)
+    return buf.getvalue()
+
+
+class _FakeResponse:
+    def __init__(
+        self,
+        payload: dict | list | None = None,
+        status_code: int = 200,
+        content: bytes = b"",
+        text: str = "",
+    ) -> None:
+        self._payload = payload
+        self.status_code = status_code
+        self.content = content
+        self.text = text or (json.dumps(payload, ensure_ascii=False) if payload is not None else "")
+
+    def json(self):
+        if self._payload is None:
+            raise ValueError("No JSON")
+        return self._payload
+
+
+# --- config.py ---
+
+def test_config_roundtrip_and_env_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    cfg_path = tmp_path / "nested" / "config.json"
+    monkeypatch.setenv("BITRIXSNAP_CONFIG_PATH", str(cfg_path))
+    assert config.get_config_path() == cfg_path
+
+    default_cfg = config.load_config()
+    assert default_cfg.delivery_mode == "webhook"
+    assert default_cfg.ai_provider == "gemini"
+    assert default_cfg.gemini_model == "gemini-4-hydrogen"
+    assert default_cfg.update_repo == "OlgaKaturkina/bitrix-snap"
+    assert default_cfg.bitrix_task_email == ""
+
+    updated = default_cfg.model_copy(
+        update={
+            "bitrix_webhook_url": "https://b24.example.ru/rest/7/secret123/",
+            "ai_provider": "openai_compat",
+            "openai_api_key": "sk-test",
+            "github_token": "github_pat_test",
+            "default_tags": "баг, входящие",
+        }
+    )
+    saved = config.save_config(updated)
+    assert saved == cfg_path
+    loaded = config.load_config()
+    assert loaded.bitrix_webhook_url == "https://b24.example.ru/rest/7/secret123/"
+    assert loaded.ai_provider == "openai_compat"
+    assert loaded.openai_api_key == "sk-test"
+    assert loaded.github_token == "github_pat_test"
+    assert loaded.default_tags == "баг, входящие"
+
+
+def test_config_malformed_json_returns_default(tmp_path: Path) -> None:
+    bad = tmp_path / "config.json"
+    bad.write_text("{broken json", encoding="utf-8")
+    loaded = config.load_config(bad)
+    assert loaded == config.AppConfig()
+
+
+def test_validate_ready_for_send() -> None:
+    empty_wh = config.AppConfig(delivery_mode="webhook")
+    assert len(config.validate_ready_for_send(empty_wh)) == 2
+
+    ready_wh = config.AppConfig(
+        delivery_mode="webhook",
+        gemini_api_key="key",
+        bitrix_webhook_url="https://example.ru/rest/1/abc/",
+    )
+    assert config.validate_ready_for_send(ready_wh) == []
+
+    empty_openai = config.AppConfig(
+        delivery_mode="webhook",
+        ai_provider="openai_compat",
+        openai_base_url="",
+        openai_api_key="",
+        openai_model="",
+        bitrix_webhook_url="https://example.ru/rest/1/abc/",
+    )
+    errs_openai = config.validate_ready_for_send(empty_openai)
+    assert len(errs_openai) == 3
+
+    ready_openai = config.AppConfig(
+        delivery_mode="webhook",
+        ai_provider="openai_compat",
+        openai_base_url="https://api.proxyapi.ru/openai/v1",
+        openai_api_key="sk-123",
+        openai_model="gpt-4o-mini",
+        bitrix_webhook_url="https://example.ru/rest/1/abc/",
+    )
+    assert config.validate_ready_for_send(ready_openai) == []
+
+    empty_email = config.AppConfig(delivery_mode="email", gemini_api_key="key")
+    assert len(config.validate_ready_for_send(empty_email)) == 3
+
+
+# --- image_utils.py ---
+
+def test_sanitize_filename() -> None:
+    assert image_utils.sanitize_filename('bad:name*with/slashes?.PNG') == "bad_name_with_slashes_.png"
+    default_name = image_utils.sanitize_filename("")
+    assert default_name.startswith("screenshot_") and default_name.endswith(".png")
+    long_name = "a" * 200 + ".png"
+    sanitized = image_utils.sanitize_filename(long_name)
+    assert len(sanitized) <= 120 and sanitized.endswith(".png")
+
+
+def test_prepare_image_resizes_and_keeps_png() -> None:
+    raw = _make_png_bytes(width=3000, height=1500)
+    prepared = image_utils.prepare_image_bytes(raw, source_name="screen:1.png", max_side=2048)
+    assert prepared.mime_type == "image/png"
+    assert prepared.width == 2048
+    assert prepared.height == 1024
+    assert prepared.filename == "screen_1.png"
+
+
+def test_prepare_image_falls_back_to_jpeg_when_oversized() -> None:
+    raw = _make_rgba_bytes(width=200, height=200)
+    prepared = image_utils.prepare_image_bytes(raw, source_name="alpha.png", max_bytes=100)
+    assert prepared.mime_type == "image/jpeg"
+    assert prepared.filename == "alpha.jpg"
+    assert prepared.data.startswith(b"\xff\xd8")
+
+
+# --- ai_analyzer.py (Gemini & OpenAI-compatible) ---
+
+def test_format_description_for_bitrix() -> None:
+    draft = ai_analyzer.TaskDraft(
+        title="Поправить кнопку",
+        description="На странице оплаты кнопка уехала вправо.",
+        checklist=["Проверить CSS", "Протестировать на мобильном"],
+    )
+    text = ai_analyzer.format_description_for_bitrix(draft, "срочно до вечера")
+    assert "На странице оплаты кнопка уехала вправо." in text
+    assert "Шаги:\n• Проверить CSS\n• Протестировать на мобильном" in text
+    assert "Комментарий пользователя: срочно до вечера" in text
+
+
+def test_build_http_options_with_proxy_and_base_url() -> None:
+    opts = ai_analyzer.build_http_options(
+        proxy="socks5://user:pass@127.0.0.1:1080",
+        base_url="https://proxy.example.com/",
+        timeout_ms=60_000,
+    )
+    assert opts.timeout == 60_000
+    assert opts.base_url == "https://proxy.example.com"
+    assert opts.client_args == {"proxy": "socks5://user:pass@127.0.0.1:1080"}
+
+
+def test_analyze_screenshot_uses_interactions_api() -> None:
+    img = image_utils.prepare_image_bytes(_make_png_bytes(), source_name="bug.png")
+    cfg = config.AppConfig(
+        ai_provider="gemini",
+        gemini_api_key="test-key",
+        gemini_model="gemini-4-hydrogen",
+        gemini_proxy="http://127.0.0.1:8080",
+    )
+
+    payload = {
+        "title": "Исправить ошибку 500",
+        "description": "При сохранении заказа возвращается 500.",
+        "checklist": ["Проверить логи", "Воспроизвести локально"],
+        "deadline_iso": "2026-12-25T18:00:00",
+        "priority": "high",
+        "tags": ["#ошибка", "бэкенд"],
+    }
+    fake_interaction = SimpleNamespace(output_text=f"```json\n{json.dumps(payload, ensure_ascii=False)}\n```")
+    fake_client = MagicMock()
+    fake_client.__enter__.return_value = fake_client
+    fake_client.__exit__.return_value = False
+    fake_client.interactions.create.return_value = fake_interaction
+
+    with patch.object(ai_analyzer.genai, "Client", return_value=fake_client) as mock_client_cls:
+        draft = ai_analyzer.analyze_screenshot(
+            image=img,
+            config=cfg,
+            user_comment="срочно",
+            now=datetime(2026, 12, 23, 10, 0),
+        )
+
+    assert mock_client_cls.call_count == 1
+    _, client_kwargs = mock_client_cls.call_args
+    assert client_kwargs["api_key"] == "test-key"
+    assert client_kwargs["http_options"].client_args == {"proxy": "http://127.0.0.1:8080"}
+
+    _, call_kwargs = fake_client.interactions.create.call_args
+    assert call_kwargs["model"] == "gemini-4-hydrogen"
+    assert call_kwargs["store"] is False
+    assert "response_mime_type" not in call_kwargs
+    assert call_kwargs["response_format"]["type"] == "text"
+    assert call_kwargs["response_format"]["mime_type"] == "application/json"
+    assert call_kwargs["input"][1]["type"] == "image"
+    assert base64.b64decode(call_kwargs["input"][1]["data"]) == img.data
+
+    assert draft.title == "Исправить ошибку 500"
+    assert draft.priority == "high"
+    assert draft.tags == ["ошибка", "бэкенд"]
+
+
+def test_analyze_screenshot_maps_geo_error() -> None:
+    img = image_utils.prepare_image_bytes(_make_png_bytes())
+    cfg = config.AppConfig(ai_provider="gemini", gemini_api_key="test-key")
+    fake_client = MagicMock()
+    fake_client.__enter__.return_value = fake_client
+    fake_client.__exit__.return_value = False
+    fake_client.interactions.create.side_effect = RuntimeError("User location is not supported for the API use.")
+
+    with patch.object(ai_analyzer.genai, "Client", return_value=fake_client):
+        with pytest.raises(ai_analyzer.AnalyzerError, match="прокси"):
+            ai_analyzer.analyze_screenshot(img, cfg)
+
+
+def test_openai_compat_analyzer_retries_without_response_format_and_sets_vibecode_header() -> None:
+    img = image_utils.prepare_image_bytes(_make_png_bytes(), source_name="vibe.png")
+    cfg = config.AppConfig(
+        ai_provider="openai_compat",
+        openai_base_url="https://vibecode.bitrix24.tech/v1",
+        openai_api_key="vibe_secret",
+        openai_model="bitrix/bitrixgpt-5.5",
+        openai_proxy="http://127.0.0.1:8888",
+    )
+
+    calls: list[dict] = []
+
+    def fake_post(url, headers=None, json=None, proxies=None, timeout=None):  # noqa: A002
+        calls.append({"url": url, "headers": headers, "json": json, "proxies": proxies})
+        if len(calls) == 1:
+            return _FakeResponse(
+                {"error": {"message": "response_format json_object is not supported"}},
+                status_code=400,
+            )
+        task_json = {
+            "title": "Проверить отчёт",
+            "description": "На скриншоте не сходятся суммы.",
+            "checklist": [],
+            "deadline_iso": None,
+            "priority": "normal",
+            "tags": ["#отчёт"],
+        }
+        return _FakeResponse(
+            {
+                "choices": [
+                    {
+                        "message": {
+                            "content": f"Вот результат:\n```json\n{__import__('json').dumps(task_json, ensure_ascii=False)}\n```"
+                        }
+                    }
+                ]
+            },
+            status_code=200,
+        )
+
+    session = MagicMock(spec=requests.Session)
+    session.post.side_effect = fake_post
+
+    draft = ai_analyzer._analyze_with_openai_compat(
+        img,
+        cfg,
+        "срочно",
+        datetime(2026, 12, 23, 12, 0),
+        session=session,
+    )
+    assert len(calls) == 2
+    assert calls[0]["url"] == "https://vibecode.bitrix24.tech/v1/chat/completions"
+    assert calls[0]["headers"]["X-Api-Key"] == "vibe_secret"
+    assert calls[0]["headers"]["Authorization"] == "Bearer vibe_secret"
+    assert calls[0]["proxies"] == {"http": "http://127.0.0.1:8888", "https": "http://127.0.0.1:8888"}
+    assert "response_format" in calls[0]["json"]
+    assert "response_format" not in calls[1]["json"]
+    assert draft.title == "Проверить отчёт"
+    assert draft.tags == ["отчёт"]
+
+
+def test_list_openai_models() -> None:
+    session = MagicMock(spec=requests.Session)
+    session.get.return_value = _FakeResponse(
+        {"data": [{"id": "gpt-4o"}, {"id": "claude-sonnet"}, {"id": "gpt-4o"}]},
+        status_code=200,
+    )
+    models = ai_analyzer.list_openai_models("https://api.proxyapi.ru/openai/v1/", "sk-123", session=session)
+    assert models == ["claude-sonnet", "gpt-4o"]
+    called_url = session.get.call_args[0][0]
+    assert called_url == "https://api.proxyapi.ru/openai/v1/models"
+
+
+# --- bitrix_webhook.py ---
+
+def test_parse_webhook_url_strips_profile_json() -> None:
+    info = bitrix_webhook.parse_webhook_url(
+        "https://portal.bitrix24.example/rest/42/secretTOKEN/profile.json"
+    )
+    assert info.portal_origin == "https://portal.bitrix24.example"
+    assert info.user_id == 42
+    assert info.base_url == "https://portal.bitrix24.example/rest/42/secretTOKEN/"
+
+    with pytest.raises(bitrix_webhook.BitrixError):
+        bitrix_webhook.parse_webhook_url("https://example.ru/invalid")
+
+
+def test_bitrix_create_task_one_step_upload_with_n_prefix() -> None:
+    session = MagicMock(spec=requests.Session)
+    captured: list[tuple[str, dict]] = []
+
+    def fake_post(url: str, json=None, files=None, timeout=None):  # noqa: A002
+        captured.append((url, json or {}))
+        if url.endswith("/disk.storage.getList.json"):
+            return _FakeResponse({"result": [{"ID": "10", "ENTITY_TYPE": "user"}]})
+        if url.endswith("/disk.storage.getChildren.json"):
+            return _FakeResponse({"result": [{"ID": "20", "NAME": "Скриншоты для задач", "TYPE": "folder"}]})
+        if url.endswith("/disk.folder.uploadFile.json"):
+            return _FakeResponse({"result": {"ID": 6687, "FILE_ID": 28073}})
+        if url.endswith("/tasks.task.add.json"):
+            return _FakeResponse({"result": {"task": {"id": "777"}}})
+        raise AssertionError(f"Unexpected URL: {url}")
+
+    session.post.side_effect = fake_post
+
+    client = bitrix_webhook.BitrixWebhookClient(
+        "https://portal.bitrix24.example/rest/5/abc/profile.json",
+        session=session,
+    )
+    cfg = config.AppConfig(
+        bitrix_webhook_url="https://portal.bitrix24.example/rest/5/abc/",
+        bitrix_group_id="15",
+        default_tags="входящие, баг",
+    )
+    draft = ai_analyzer.TaskDraft(
+        title="Тестовая задача",
+        description="Описание",
+        deadline_iso="2026-12-26T18:00:00",
+        priority="high",
+        tags=["Баг", "UI"],
+    )
+    img = image_utils.prepare_image_bytes(_make_png_bytes(), source_name="test.png")
+
+    result = client.create_task(draft, img, cfg, user_comment="важно")
+    assert result.task_id == "777"
+    assert result.task_url == "https://portal.bitrix24.example/company/personal/user/5/tasks/task/view/777/"
+    assert result.warnings == []
+
+    add_calls = [payload for url, payload in captured if url.endswith("/tasks.task.add.json")]
+    fields = add_calls[0]["fields"]
+    assert fields["UF_TASK_WEBDAV_FILES"] == ["n6687"]
+    assert fields["GROUP_ID"] == 15
+    assert fields["PRIORITY"] == "2"
+    assert fields["DEADLINE"] == "2026-12-26T18:00:00"
+    assert fields["TAGS"] == ["входящие", "баг", "UI"]
+
+
+def test_bitrix_two_step_upload_url() -> None:
+    session = MagicMock(spec=requests.Session)
+
+    def fake_post(url: str, json=None, files=None, timeout=None):  # noqa: A002
+        if url.endswith("/disk.storage.getList.json"):
+            return _FakeResponse({"result": [{"ID": "10", "ENTITY_TYPE": "user"}]})
+        if url.endswith("/disk.storage.getChildren.json"):
+            return _FakeResponse({"result": []})
+        if url.endswith("/disk.storage.addFolder.json"):
+            return _FakeResponse({"result": {"ID": "30"}})
+        if url.endswith("/disk.folder.uploadFile.json"):
+            return _FakeResponse(
+                {
+                    "result": {
+                        "uploadUrl": "https://upload.example.ru/put?token=xyz",
+                        "fieldName": "custom_file",
+                    }
+                }
+            )
+        if url == "https://upload.example.ru/put?token=xyz":
+            assert files is not None and "custom_file" in files
+            return _FakeResponse({"result": {"ID": 9001, "FILE_ID": 50001}})
+        raise AssertionError(f"Unexpected URL: {url}")
+
+    session.post.side_effect = fake_post
+    client = bitrix_webhook.BitrixWebhookClient(
+        "https://portal.bitrix24.example/rest/5/abc/",
+        session=session,
+    )
+    img = image_utils.prepare_image_bytes(_make_png_bytes(), source_name="step2.png")
+    assert client.upload_screenshot(img, user_id=5) == 9001
+
+
+def test_bitrix_disk_failure_falls_back_gracefully() -> None:
+    session = MagicMock(spec=requests.Session)
+
+    def fake_post(url: str, json=None, files=None, timeout=None):  # noqa: A002
+        if url.endswith("/disk.storage.getList.json"):
+            return _FakeResponse({"error": "insufficient_scope", "error_description": "No disk"})
+        if url.endswith("/tasks.task.add.json"):
+            assert "UF_TASK_WEBDAV_FILES" not in (json or {})["fields"]
+            return _FakeResponse({"result": {"task": {"id": "888"}}})
+        raise AssertionError(f"Unexpected URL: {url}")
+
+    session.post.side_effect = fake_post
+    client = bitrix_webhook.BitrixWebhookClient(
+        "https://portal.bitrix24.example/rest/5/abc/",
+        session=session,
+    )
+    cfg = config.AppConfig(
+        bitrix_webhook_url="https://portal.bitrix24.example/rest/5/abc/",
+        attach_screenshot=True,
+    )
+    draft = ai_analyzer.TaskDraft(title="Без файла", description="Текст")
+    img = image_utils.prepare_image_bytes(_make_png_bytes())
+
+    result = client.create_task(draft, img, cfg)
+    assert result.task_id == "888"
+    assert len(result.warnings) == 1
+    assert "не удалось прикрепить" in result.warnings[0]
+
+
+# --- email_sender.py ---
+
+def test_clean_smtp_password_strips_gmail_spaces() -> None:
+    assert email_sender.clean_smtp_password("abcd efgh ijkl mnop", "smtp.gmail.com") == "abcdefghijklmnop"
+    assert email_sender.clean_smtp_password("my pass", "smtp.yandex.ru") == "my pass"
+
+
+def test_send_task_email_uses_smtp_ssl() -> None:
+    cfg = config.AppConfig(
+        delivery_mode="email",
+        bitrix_task_email="fwd-test@portal.bitrix24.example",
+        smtp_host="smtp.gmail.com",
+        smtp_port=465,
+        smtp_use_ssl=True,
+        smtp_username="user@gmail.com",
+        smtp_password="abcd efgh ijkl mnop",
+    )
+    draft = ai_analyzer.TaskDraft(
+        title="Задача по почте",
+        description="Детали задачи",
+        deadline_iso="2026-12-27T18:00:00",
+    )
+    img = image_utils.prepare_image_bytes(_make_png_bytes(), source_name="mail.png")
+
+    fake_smtp = MagicMock()
+    fake_smtp.__enter__.return_value = fake_smtp
+    fake_smtp.__exit__.return_value = False
+
+    with patch.object(email_sender.smtplib, "SMTP_SSL", return_value=fake_smtp) as mock_ssl:
+        res = email_sender.send_task_email(draft, img, cfg, user_comment="проверить")
+
+    mock_ssl.assert_called_once()
+    fake_smtp.login.assert_called_once_with("user@gmail.com", "abcdefghijklmnop")
+    sent_msg = fake_smtp.send_message.call_args[0][0]
+    assert sent_msg["To"] == "fwd-test@portal.bitrix24.example"
+    assert sent_msg["Subject"] == "Задача по почте"
+    assert len(list(sent_msg.iter_attachments())) == 1
+    assert res.mode == "email"
+
+
+# --- updater.py ---
+
+def test_version_parsing_and_comparison() -> None:
+    assert updater.parse_version("v1.2.10") == (1, 2, 10)
+    assert updater.is_newer_version("v1.2.0", "1.1.9") is True
+    assert updater.is_newer_version("1.1.0", "v1.1.0") is False
+    assert updater.is_newer_version("1.0.9", "1.1.0") is False
+
+
+def test_check_for_updates_private_repo_and_asset_api_url() -> None:
+    cfg_no_tok = config.AppConfig(update_repo="OlgaKaturkina/bitrix-snap", github_token="")
+    sess_404 = MagicMock(spec=requests.Session)
+    sess_404.get.return_value = _FakeResponse({"message": "Not Found"}, status_code=404)
+    with pytest.raises(updater.UpdateError, match="приватный"):
+        updater.check_for_updates(cfg_no_tok, current_version="1.0.0", session=sess_404)
+
+    cfg = config.AppConfig(update_repo="OlgaKaturkina/bitrix-snap", github_token="ghp_ro")
+    sess_ok = MagicMock(spec=requests.Session)
+    sess_ok.get.return_value = _FakeResponse(
+        {
+            "tag_name": "v1.2.0",
+            "name": "BitrixSnap v1.2.0",
+            "body": "Добавлена новая фича",
+            "html_url": "https://github.com/OlgaKaturkina/bitrix-snap/releases/tag/v1.2.0",
+            "published_at": "2026-12-23T12:00:00Z",
+            "zipball_url": "https://api.github.com/repos/OlgaKaturkina/bitrix-snap/zipball/v1.2.0",
+            "assets": [
+                {
+                    "name": "bitrix-snap-windows.zip",
+                    "url": "https://api.github.com/repos/OlgaKaturkina/bitrix-snap/releases/assets/99",
+                    "browser_download_url": "https://github.com/OlgaKaturkina/bitrix-snap/releases/download/v1.2.0/bitrix-snap-windows.zip",
+                }
+            ],
+        },
+        status_code=200,
+    )
+    info = updater.check_for_updates(cfg, current_version="1.1.0", session=sess_ok)
+    assert info.has_update is True
+    assert info.latest_version == "1.2.0"
+    assert info.is_asset_api is True
+    assert info.download_url == "https://api.github.com/repos/OlgaKaturkina/bitrix-snap/releases/assets/99"
+    sent_headers = sess_ok.get.call_args[1]["headers"]
+    assert sent_headers["Authorization"] == "Bearer ghp_ro"
+
+
+def test_check_for_updates_public_repo_without_token() -> None:
+    cfg = config.AppConfig(update_repo="OlgaKaturkina/bitrix-snap", github_token="")
+    sess = MagicMock(spec=requests.Session)
+    sess.get.return_value = _FakeResponse(
+        {
+            "tag_name": "v1.2.0",
+            "name": "BitrixSnap v1.2.0",
+            "body": "Публичное обновление",
+            "html_url": "https://github.com/OlgaKaturkina/bitrix-snap/releases/tag/v1.2.0",
+            "published_at": "2026-12-23T12:00:00Z",
+            "zipball_url": "https://api.github.com/repos/OlgaKaturkina/bitrix-snap/zipball/v1.2.0",
+            "assets": [],
+        },
+        status_code=200,
+    )
+    info = updater.check_for_updates(cfg, current_version="1.1.0", session=sess)
+    assert info.has_update is True
+    assert info.is_asset_api is False
+    assert info.download_url == "https://api.github.com/repos/OlgaKaturkina/bitrix-snap/zipball/v1.2.0"
+    sent_headers = sess.get.call_args[1]["headers"]
+    assert "Authorization" not in sent_headers
+
+
+def test_download_stage_and_copy_preserves_protected_dirs(tmp_path: Path) -> None:
+    app_dir = tmp_path / "app"
+    app_dir.mkdir()
+    (app_dir / "requirements.txt").write_text("requests>=2.32.0\n", encoding="utf-8")
+    (app_dir / "config.json").write_text('{"secret": "keep"}', encoding="utf-8")
+    (app_dir / ".venv").mkdir()
+    (app_dir / ".venv" / "marker.txt").write_text("keep-venv", encoding="utf-8")
+
+    # Имитируем GitHub zipball с вложенной папкой-хешем
+    zip_bytes = _make_zip_bytes(
+        {
+            "OlgaKaturkina-bitrix-snap-abc123/app.py": b"print('v2')\n",
+            "OlgaKaturkina-bitrix-snap-abc123/bitrix_snap/__init__.py": b"__version__ = '2.0.0'\n",
+            "OlgaKaturkina-bitrix-snap-abc123/requirements.txt": b"requests>=2.32.0\nhttpx>=0.28\n",
+            "OlgaKaturkina-bitrix-snap-abc123/config.json": b'{"secret": "overwrite-attempt"}',
+            "OlgaKaturkina-bitrix-snap-abc123/.venv/bad.txt": b"should-not-copy",
+        }
+    )
+
+    session = MagicMock(spec=requests.Session)
+    session.get.return_value = _FakeResponse(status_code=200, content=zip_bytes)
+
+    info = updater.UpdateInfo(
+        current_version=__version__,
+        latest_version="2.0.0",
+        has_update=True,
+        release_name="v2.0.0",
+        release_notes="",
+        html_url="",
+        download_url="https://api.github.com/repos/OlgaKaturkina/bitrix-snap/releases/assets/1",
+        is_asset_api=True,
+        asset_name="bitrix-snap-windows.zip",
+        published_at="",
+    )
+    cfg = config.AppConfig(github_token="ghp_ro")
+
+    staged = updater.download_and_stage_update(info, cfg, app_dir=app_dir, session=session)
+    assert staged.requirements_changed is True
+    assert session.get.call_args[1]["headers"]["Accept"] == "application/octet-stream"
+
+    copied = updater.copy_update_files(staged.source_root, app_dir)
+    assert "app.py" in copied
+    assert "bitrix_snap/__init__.py" in copied
+    assert "config.json" not in copied
+    assert (app_dir / "config.json").read_text(encoding="utf-8") == '{"secret": "keep"}'
+    assert (app_dir / ".venv" / "marker.txt").read_text(encoding="utf-8") == "keep-venv"
+    assert not (app_dir / ".venv" / "bad.txt").exists()
+
+    script = updater.build_windows_updater_script(
+        staged.source_root, app_dir, pid=1234, requirements_changed=True, staging_dir=staged.staging_dir
+    )
+    assert "'.venv', '.git', '__pycache__', '.pytest_cache', 'config.json'" in script
+    assert "pip install" in script
+    assert "BitrixSnap.vbs" in script
+
+
+# --- pipeline.py ---
+
+def test_pipeline_dispatches_webhook_and_email() -> None:
+    img = image_utils.prepare_image_bytes(_make_png_bytes())
+    draft = ai_analyzer.TaskDraft(title="Из пайплайна", description="Описание")
+    progress_log: list[str] = []
+
+    cfg_wh = config.AppConfig(
+        delivery_mode="webhook",
+        gemini_api_key="k",
+        bitrix_webhook_url="https://portal.bitrix24.example/rest/1/sec/",
+    )
+    expected_wh = pipeline.TaskResult(title="Из пайплайна", description="Описание", mode="webhook", task_id="12")
+    with (
+        patch.object(pipeline, "analyze_screenshot", return_value=draft),
+        patch.object(pipeline.BitrixWebhookClient, "create_task", return_value=expected_wh),
+    ):
+        res_wh = pipeline.process_screenshot_to_task(img, cfg_wh, on_progress=progress_log.append)
+    assert res_wh.task_id == "12"
+    assert len(progress_log) == 2
+
+    cfg_em = config.AppConfig(
+        delivery_mode="email",
+        gemini_api_key="k",
+        bitrix_task_email="fwd-test@portal.bitrix24.example",
+        smtp_username="user@gmail.com",
+        smtp_password="secret",
+    )
+    expected_em = pipeline.TaskResult(title="Из пайплайна", description="Описание", mode="email")
+    with (
+        patch.object(pipeline, "analyze_screenshot", return_value=draft),
+        patch.object(pipeline, "send_task_email", return_value=expected_em),
+    ):
+        res_em = pipeline.process_screenshot_to_task(img, cfg_em)
+    assert res_em.mode == "email"
