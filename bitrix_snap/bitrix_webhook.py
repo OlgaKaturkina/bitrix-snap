@@ -1,10 +1,11 @@
-"""Клиент входящего вебхука Битрикс24: keep-alive сессии, кэш Диска и создание задач."""
+"""Клиент входящего вебхука Битрикс24: keep-alive сессии, кэш Диска/задач и создание задач со связями."""
 
 from __future__ import annotations
 
 import base64
 import re
 import threading
+import time
 from dataclasses import dataclass
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, Optional
@@ -20,6 +21,8 @@ if TYPE_CHECKING:
     from .pipeline import TaskResult
 
 WEBHOOK_RE = re.compile(r"^(https?://[^/]+)/rest/(\d+)/([^/?#]+)(?:/.*)?$", re.IGNORECASE)
+BBCODE_TAG_RE = re.compile(r"\[/?[^\]]+\]")
+WS_RE = re.compile(r"\s+")
 
 PRIORITY_MAP = {
     "low": "0",
@@ -27,10 +30,26 @@ PRIORITY_MAP = {
     "high": "2",
 }
 
+ACTIVE_TASKS_CACHE_TTL_SEC = 90.0
+CLOSED_STATUSES = {"5", "6", "7"}
+
 _CACHE_LOCK = threading.Lock()
 _SESSION_POOL: dict[str, requests.Session] = {}
 _STORAGE_CACHE: dict[tuple[str, int], int] = {}
 _FOLDER_CACHE: dict[tuple[str, int, str], int] = {}
+_ACTIVE_TASKS_CACHE: dict[tuple[str, int], tuple[float, list["ExistingTask"]]] = {}
+
+
+@dataclass(frozen=True)
+class ExistingTask:
+    """Краткое представление открытой задачи Битрикс24 для AI-подбора связей."""
+
+    task_id: int
+    title: str
+    parent_id: Optional[int] = None
+    group_id: Optional[int] = None
+    status: str = ""
+    description_snippet: str = ""
 
 
 def _get_shared_session(portal_origin: str) -> requests.Session:
@@ -45,11 +64,39 @@ def _get_shared_session(portal_origin: str) -> requests.Session:
         return session
 
 
+def clear_tasks_cache() -> None:
+    """Очищает кэш списка активных задач Битрикс24."""
+    with _CACHE_LOCK:
+        _ACTIVE_TASKS_CACHE.clear()
+
+
 def clear_disk_cache() -> None:
-    """Очищает кэш ID хранилищ и папок Диска Битрикс24."""
+    """Очищает кэш ID хранилищ, папок Диска и списка активных задач Битрикс24."""
     with _CACHE_LOCK:
         _STORAGE_CACHE.clear()
         _FOLDER_CACHE.clear()
+        _ACTIVE_TASKS_CACHE.clear()
+
+
+def _clean_description_snippet(raw: Any, max_len: int = 120) -> str:
+    text = str(raw or "")
+    if not text:
+        return ""
+    stripped = BBCODE_TAG_RE.sub(" ", text)
+    compact = WS_RE.sub(" ", stripped).strip()
+    if len(compact) > max_len:
+        return compact[: max_len - 1].rstrip() + "…"
+    return compact
+
+
+def _parse_optional_pos_int(value: Any) -> Optional[int]:
+    if value is None:
+        return None
+    s = str(value).strip()
+    if not s.isdigit():
+        return None
+    parsed = int(s)
+    return parsed if parsed > 0 else None
 
 
 class BitrixError(Exception):
@@ -330,6 +377,122 @@ class BitrixWebhookClient:
 
         return sorted(projects, key=lambda pair: pair[1].lower())
 
+    def _parse_task_items(self, result: Any, limit: int, exclude_closed: bool) -> list[ExistingTask]:
+        raw_items: Any = None
+        if isinstance(result, dict):
+            if isinstance(result.get("tasks"), list):
+                raw_items = result["tasks"]
+            elif isinstance(result.get("items"), list):
+                raw_items = result["items"]
+        elif isinstance(result, list):
+            raw_items = result
+
+        if not isinstance(raw_items, list):
+            return []
+
+        tasks: list[ExistingTask] = []
+        seen: set[int] = set()
+        for item in raw_items:
+            if not isinstance(item, dict):
+                continue
+            tid = _parse_optional_pos_int(item.get("id") if item.get("id") is not None else item.get("ID"))
+            if tid is None or tid in seen:
+                continue
+            title = str(item.get("title") if item.get("title") is not None else item.get("TITLE") or "").strip()
+            if not title:
+                continue
+
+            status_val = item.get("status")
+            if status_val is None:
+                status_val = item.get("STATUS")
+            if status_val is None:
+                status_val = item.get("realStatus")
+            if status_val is None:
+                status_val = item.get("REAL_STATUS")
+            status_str = str(status_val or "").strip()
+
+            if exclude_closed and status_str in CLOSED_STATUSES:
+                continue
+
+            parent_id = _parse_optional_pos_int(
+                item.get("parentId") if item.get("parentId") is not None else item.get("PARENT_ID")
+            )
+            group_id = _parse_optional_pos_int(
+                item.get("groupId") if item.get("groupId") is not None else item.get("GROUP_ID")
+            )
+            raw_desc = (
+                item.get("description")
+                if item.get("description") is not None
+                else item.get("DESCRIPTION")
+            )
+            snippet = _clean_description_snippet(raw_desc, max_len=120)
+
+            seen.add(tid)
+            tasks.append(
+                ExistingTask(
+                    task_id=tid,
+                    title=title,
+                    parent_id=parent_id,
+                    group_id=group_id,
+                    status=status_str,
+                    description_snippet=snippet,
+                )
+            )
+            if len(tasks) >= limit:
+                break
+
+        return tasks
+
+    def list_active_tasks(self, limit: int = 40, force_refresh: bool = False) -> list[ExistingTask]:
+        """Возвращает последние открытые задачи Битрикс24 с TTL-кэшем (90 сек)."""
+        clamped_limit = max(1, min(50, int(limit)))
+        cache_key = (self.info.base_url, clamped_limit)
+        if self._use_cache and not force_refresh:
+            with _CACHE_LOCK:
+                cached = _ACTIVE_TASKS_CACHE.get(cache_key)
+                if cached is not None and (time.monotonic() - cached[0]) < ACTIVE_TASKS_CACHE_TTL_SEC:
+                    return list(cached[1])
+
+        select_fields = ["ID", "TITLE", "PARENT_ID", "GROUP_ID", "STATUS", "DESCRIPTION"]
+        exclude_closed = False
+        try:
+            raw = self._call(
+                "tasks.task.list",
+                {
+                    "order": {"CHANGED_DATE": "desc"},
+                    "filter": {"<REAL_STATUS": 5},
+                    "select": select_fields,
+                    "limit": clamped_limit,
+                },
+            )
+        except BitrixError:
+            exclude_closed = True
+            raw = self._call(
+                "tasks.task.list",
+                {
+                    "order": {"ID": "desc"},
+                    "select": select_fields,
+                    "limit": clamped_limit,
+                },
+            )
+
+        tasks = self._parse_task_items(raw, limit=clamped_limit, exclude_closed=exclude_closed)
+        if self._use_cache:
+            with _CACHE_LOCK:
+                _ACTIVE_TASKS_CACHE[cache_key] = (time.monotonic(), list(tasks))
+        return tasks
+
+    def remember_created_task(self, task: ExistingTask) -> None:
+        """Добавляет только что созданную задачу в начало кэша для следующих скриншотов."""
+        now = time.monotonic()
+        with _CACHE_LOCK:
+            for key in list(_ACTIVE_TASKS_CACHE.keys()):
+                if key[0] != self.info.base_url:
+                    continue
+                _, existing = _ACTIVE_TASKS_CACHE[key]
+                merged = [task] + [item for item in existing if item.task_id != task.task_id]
+                _ACTIVE_TASKS_CACHE[key] = (now, merged[: key[1]])
+
     def _find_user_storage_id(self, user_id: int) -> int:
         storages = self._call(
             "disk.storage.getList",
@@ -514,7 +677,6 @@ class BitrixWebhookClient:
                             )
                             return self._extract_uploaded_file_id(res, image)
                     except BitrixError:
-                        # Переходим к резервной загрузке в корень хранилища
                         pass
 
         try:
@@ -543,8 +705,9 @@ class BitrixWebhookClient:
         preuploaded_disk_file_id: Optional[int] = None,
         skip_upload: bool = False,
         extra_warnings: Optional[list[str]] = None,
+        existing_tasks: Optional[list[ExistingTask]] = None,
     ) -> TaskResult:
-        """Создаёт задачу в Битрикс24, используя предзагруженный или новый файл с Диска."""
+        """Создаёт задачу в Битрикс24, привязывая подзадачу или зависимость при наличии."""
         from .pipeline import TaskResult
 
         warnings: list[str] = list(extra_warnings or [])
@@ -589,13 +752,64 @@ class BitrixWebhookClient:
         if tags:
             fields["TAGS"] = tags
 
-        result = self._call("tasks.task.add", {"fields": fields})
+        applied_rel_type = "new"
+        applied_rel_id: Optional[int] = None
+        if draft.relation_type == "subtask" and draft.relation_task_id and int(draft.relation_task_id) > 0:
+            applied_rel_type = "subtask"
+            applied_rel_id = int(draft.relation_task_id)
+            fields["PARENT_ID"] = applied_rel_id
+        elif draft.relation_type == "related" and draft.relation_task_id and int(draft.relation_task_id) > 0:
+            applied_rel_type = "related"
+            applied_rel_id = int(draft.relation_task_id)
+            fields["DEPENDS_ON"] = [applied_rel_id]
+
+        try:
+            result = self._call("tasks.task.add", {"fields": fields})
+        except BitrixAPIError as exc:
+            if applied_rel_id is not None:
+                fields.pop("PARENT_ID", None)
+                fields.pop("DEPENDS_ON", None)
+                warnings.append(
+                    f"Не удалось привязать задачу к #{applied_rel_id} (создана как обычная): {exc}"
+                )
+                applied_rel_type = "new"
+                applied_rel_id = None
+                result = self._call("tasks.task.add", {"fields": fields})
+            else:
+                raise
+
         task_id = _extract_task_id(result)
         task_url = (
             f"{self.info.portal_origin}/company/personal/user/{responsible_id}/tasks/task/view/{task_id}/"
             if task_id
             else None
         )
+
+        rel_title: Optional[str] = None
+        rel_url: Optional[str] = None
+        rel_reason: Optional[str] = None
+        if applied_rel_id is not None:
+            rel_url = (
+                f"{self.info.portal_origin}/company/personal/user/{responsible_id}/tasks/task/view/{applied_rel_id}/"
+            )
+            rel_reason = (draft.relation_reason or "").strip() or None
+            if existing_tasks:
+                for item in existing_tasks:
+                    if item.task_id == applied_rel_id:
+                        rel_title = item.title
+                        break
+
+        if self._use_cache and task_id and task_id.isdigit():
+            self.remember_created_task(
+                ExistingTask(
+                    task_id=int(task_id),
+                    title=draft.title,
+                    parent_id=applied_rel_id if applied_rel_type == "subtask" else None,
+                    group_id=fields.get("GROUP_ID"),
+                    status="2",
+                    description_snippet=_clean_description_snippet(description),
+                )
+            )
 
         return TaskResult(
             title=draft.title,
@@ -604,4 +818,9 @@ class BitrixWebhookClient:
             task_id=task_id,
             task_url=task_url,
             warnings=warnings,
+            relation_type=applied_rel_type,  # type: ignore[arg-type]
+            relation_task_id=applied_rel_id,
+            relation_task_title=rel_title,
+            relation_task_url=rel_url,
+            relation_reason=rel_reason,
         )

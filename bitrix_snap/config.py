@@ -50,6 +50,8 @@ class AppConfig(BaseModel):
     disk_folder_name: str = "Скриншоты для задач"
     auto_deadline: bool = True
     default_tags: str = ""
+    auto_link_tasks: bool = True
+    auto_link_max_tasks: int = 40
 
     # AI Provider
     ai_provider: Literal["gemini", "openai_compat"] = "gemini"

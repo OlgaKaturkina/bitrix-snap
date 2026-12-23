@@ -6,7 +6,7 @@ import base64
 import json
 import re
 from datetime import datetime
-from typing import Any, Literal, Optional
+from typing import TYPE_CHECKING, Any, Literal, Optional
 
 import requests
 from google import genai
@@ -16,7 +16,11 @@ from pydantic import BaseModel, Field, ValidationError
 from .config import AppConfig
 from .image_utils import PreparedImage
 
+if TYPE_CHECKING:
+    from .bitrix_webhook import ExistingTask
+
 FENCE_RE = re.compile(r"^\s*```(?:json)?\s*(.*?)\s*```\s*$", re.DOTALL | re.IGNORECASE)
+EXPLICIT_TASK_ID_RE = re.compile(r"(?:#(\d{2,9})\b|/tasks/task/view/(\d+)\b)")
 
 
 class AnalyzerError(Exception):
@@ -53,6 +57,26 @@ class TaskDraft(BaseModel):
     tags: list[str] = Field(
         default_factory=list,
         description="1–4 коротких тега на русском языке без символа #.",
+    )
+    relation_type: Literal["new", "subtask", "related"] = Field(
+        default="new",
+        description=(
+            "Связь с существующей задачей из списка: "
+            "'subtask' — конкретный шаг/подпункт внутри более крупной задачи; "
+            "'related' — самостоятельная, но тесно связанная или зависящая задача; "
+            "'new' — отдельная новая задача без явной связи."
+        ),
+    )
+    relation_task_id: Optional[int] = Field(
+        default=None,
+        description=(
+            "Числовой ID существующей задачи из переданного списка (или явно указанный в комментарии), "
+            "если relation_type='subtask' или 'related'. Иначе null."
+        ),
+    )
+    relation_reason: Optional[str] = Field(
+        default=None,
+        description="Короткое пояснение (до 120 символов), почему выбрана связь с этой задачей, или null.",
     )
 
 
@@ -115,7 +139,56 @@ def _extract_json_object(raw_text: str) -> str:
     return cleaned
 
 
-def _normalize_draft(draft: TaskDraft) -> TaskDraft:
+def _extract_explicit_task_ids(user_comment: str) -> set[int]:
+    ids: set[int] = set()
+    for match in EXPLICIT_TASK_ID_RE.finditer(user_comment or ""):
+        raw = match.group(1) or match.group(2)
+        if raw and raw.isdigit():
+            val = int(raw)
+            if val > 0:
+                ids.add(val)
+    return ids
+
+
+def _format_existing_tasks_block(existing_tasks: list[ExistingTask]) -> str:
+    if not existing_tasks:
+        return ""
+    lines = ["Открытые задачи пользователя в Битрикс24 (можно ссылаться только на эти ID):"]
+    for task in existing_tasks:
+        line = f"- #{task.task_id}: {task.title}"
+        if task.parent_id:
+            line += f" [подзадача #{task.parent_id}]"
+        if task.description_snippet:
+            line += f" — {task.description_snippet}"
+        lines.append(line)
+    return "\n".join(lines)
+
+
+def _coerce_raw_relation_fields(parsed: dict[str, Any]) -> dict[str, Any]:
+    out = dict(parsed)
+    rel_type = str(out.get("relation_type") or "new").strip().lower()
+    if rel_type not in ("new", "subtask", "related"):
+        rel_type = "new"
+    out["relation_type"] = rel_type
+
+    raw_id = out.get("relation_task_id")
+    if raw_id is None or raw_id == "" or str(raw_id).strip().lower() in ("null", "none"):
+        out["relation_task_id"] = None
+    elif isinstance(raw_id, bool):
+        out["relation_task_id"] = None
+    elif isinstance(raw_id, int):
+        out["relation_task_id"] = raw_id if raw_id > 0 else None
+    else:
+        digits = str(raw_id).strip().lstrip("#").strip()
+        out["relation_task_id"] = int(digits) if digits.isdigit() and int(digits) > 0 else None
+
+    return out
+
+
+def _normalize_draft(
+    draft: TaskDraft,
+    allowed_task_ids: Optional[set[int]] = None,
+) -> TaskDraft:
     title = (draft.title or "").strip() or "Задача по скриншоту"
     if len(title) > 250:
         title = title[:247].rstrip() + "..."
@@ -124,17 +197,40 @@ def _normalize_draft(draft: TaskDraft) -> TaskDraft:
     if deadline and deadline.lower() in ("null", "none"):
         deadline = None
 
+    rel_type: Literal["new", "subtask", "related"] = draft.relation_type
+    rel_id = draft.relation_task_id
+    rel_reason = (draft.relation_reason or "").strip() or None
+
+    if rel_type == "new" or rel_id is None or rel_id <= 0:
+        rel_type = "new"
+        rel_id = None
+        rel_reason = None
+    elif allowed_task_ids is not None and rel_id not in allowed_task_ids:
+        # Защита от выдуманного моделью несуществующего ID задачи
+        rel_type = "new"
+        rel_id = None
+        rel_reason = None
+    elif rel_reason and len(rel_reason) > 160:
+        rel_reason = rel_reason[:157].rstrip() + "..."
+
     return draft.model_copy(
         update={
             "title": title,
             "description": (draft.description or "").strip(),
             "deadline_iso": deadline,
             "tags": [t.strip().lstrip("#") for t in draft.tags if t and t.strip()],
+            "relation_type": rel_type,
+            "relation_task_id": rel_id,
+            "relation_reason": rel_reason,
         }
     )
 
 
-def _build_system_instruction(config: AppConfig, current_dt: datetime) -> str:
+def _build_system_instruction(
+    config: AppConfig,
+    current_dt: datetime,
+    has_existing_tasks: bool = False,
+) -> str:
     dt_str = current_dt.strftime("%Y-%m-%d %H:%M")
     weekday_names = [
         "понедельник",
@@ -164,8 +260,27 @@ def _build_system_instruction(config: AppConfig, current_dt: datetime) -> str:
         "(относительные даты вроде «завтра» или «в пятницу» пересчитывай от текущей даты; если время не "
         "указано — ставь 18:00:00). Если срока нет — верни null.",
         "- Приоритет (priority): high только если явно есть срочность/блокер/ошибка продакшена; иначе normal.",
-        "- Верни ответ строго в заданной JSON-схеме.",
     ]
+
+    if has_existing_tasks:
+        lines.extend(
+            [
+                "- Связь с существующими задачами (relation_type, relation_task_id, relation_reason):",
+                "  • Выбирай 'subtask', если скриншот — это конкретный подпункт, доработка или шаг внутри "
+                "существующей более крупной задачи (если подходящая задача сама является подзадачей, "
+                "предпочитай корневую родительскую задачу).",
+                "  • Выбирай 'related', если это самостоятельная задача, но явно зависящая от существующей "
+                "или относящаяся к той же заявке/клиенту/сбою.",
+                "  • Выбирай 'new' (и relation_task_id=null, relation_reason=null), если уверенной связи нет — "
+                "лучше создать новую задачу, чем привязать ошибочно.",
+                "  • Если пользователь явно указал номер #ID или ссылку на задачу в комментарии, учитывай этот ID.",
+                "  • Никогда не выдумывай ID: можно использовать только ID из списка открытых задач или комментария.",
+            ]
+        )
+    else:
+        lines.append("- Связь: ставь relation_type='new', relation_task_id=null, relation_reason=null.")
+
+    lines.append("- Верни ответ строго в заданной JSON-схеме.")
 
     extra = (config.custom_prompt_instructions or "").strip()
     if extra:
@@ -174,8 +289,19 @@ def _build_system_instruction(config: AppConfig, current_dt: datetime) -> str:
     return "\n".join(lines)
 
 
-def _build_openai_system_instruction(config: AppConfig, current_dt: datetime) -> str:
-    base = _build_system_instruction(config, current_dt)
+def _build_openai_system_instruction(
+    config: AppConfig,
+    current_dt: datetime,
+    has_existing_tasks: bool = False,
+) -> str:
+    base = _build_system_instruction(config, current_dt, has_existing_tasks=has_existing_tasks)
+    rel_schema = ""
+    if has_existing_tasks:
+        rel_schema = (
+            ',\n  "relation_type": "new | subtask | related",\n'
+            '  "relation_task_id": "числовой ID или null",\n'
+            '  "relation_reason": "короткая причина или null"'
+        )
     schema_hint = (
         "\n\nВерни ТОЛЬКО валидный JSON-объект (без markdown-блоков и пояснений) "
         "со следующими ключами:\n"
@@ -185,7 +311,8 @@ def _build_openai_system_instruction(config: AppConfig, current_dt: datetime) ->
         '  "checklist": ["шаг 1", "шаг 2"],\n'
         '  "deadline_iso": "YYYY-MM-DDTHH:MM:SS или null",\n'
         '  "priority": "low | normal | high",\n'
-        '  "tags": ["тег1", "тег2"]\n'
+        '  "tags": ["тег1", "тег2"]'
+        f"{rel_schema}\n"
         "}"
     )
     return base + schema_hint
@@ -386,6 +513,7 @@ def _analyze_with_gemini(
     config: AppConfig,
     user_comment: str,
     current_dt: datetime,
+    existing_tasks: Optional[list[ExistingTask]] = None,
 ) -> TaskDraft:
     api_key = (config.gemini_api_key or "").strip()
     if not api_key:
@@ -393,13 +521,21 @@ def _analyze_with_gemini(
             "Не указан API-ключ Google Gemini. Откройте настройки → вкладка «AI»."
         )
 
-    system_instruction = _build_system_instruction(config, current_dt)
+    tasks_list = list(existing_tasks or [])
+    explicit_ids = _extract_explicit_task_ids(user_comment)
+    allowed_ids = {t.task_id for t in tasks_list} | explicit_ids
+    has_context = bool(tasks_list or explicit_ids)
+
+    system_instruction = _build_system_instruction(config, current_dt, has_existing_tasks=has_context)
     model = (config.gemini_model or "gemini-4-hydrogen").strip() or "gemini-4-hydrogen"
 
     user_prompt = "Разбери приложенный скриншот и сформируй задачу для Битрикс24."
     comment = (user_comment or "").strip()
     if comment:
         user_prompt += f"\n\nКомментарий пользователя к скриншоту: {comment}"
+    tasks_block = _format_existing_tasks_block(tasks_list)
+    if tasks_block:
+        user_prompt += f"\n\n{tasks_block}"
 
     image_b64 = base64.b64encode(image.data).decode("utf-8")
     http_options = build_http_options(
@@ -445,7 +581,7 @@ def _analyze_with_gemini(
             f"Gemini вернул ответ в неожиданном формате JSON: {exc}"
         ) from exc
 
-    return _normalize_draft(draft)
+    return _normalize_draft(draft, allowed_task_ids=allowed_ids)
 
 
 def _analyze_with_openai_compat(
@@ -454,6 +590,7 @@ def _analyze_with_openai_compat(
     user_comment: str,
     current_dt: datetime,
     session: Optional[requests.Session] = None,
+    existing_tasks: Optional[list[ExistingTask]] = None,
 ) -> TaskDraft:
     base_url = (config.openai_base_url or "").strip()
     api_key = (config.openai_api_key or "").strip()
@@ -466,15 +603,27 @@ def _analyze_with_openai_compat(
     if not model:
         raise AnalyzerError("Не указана модель OpenAI-совместимого сервиса (вкладка «AI»).")
 
+    tasks_list = list(existing_tasks or [])
+    explicit_ids = _extract_explicit_task_ids(user_comment)
+    allowed_ids = {t.task_id for t in tasks_list} | explicit_ids
+    has_context = bool(tasks_list or explicit_ids)
+
     endpoint = _openai_chat_endpoint(base_url)
     headers = _build_openai_headers(base_url, api_key)
     proxies = _build_requests_proxies(config.openai_proxy)
-    system_instruction = _build_openai_system_instruction(config, current_dt)
+    system_instruction = _build_openai_system_instruction(
+        config,
+        current_dt,
+        has_existing_tasks=has_context,
+    )
 
     user_prompt = "Разбери приложенный скриншот и сформируй задачу для Битрикс24 в формате JSON."
     comment = (user_comment or "").strip()
     if comment:
         user_prompt += f"\n\nКомментарий пользователя к скриншоту: {comment}"
+    tasks_block = _format_existing_tasks_block(tasks_list)
+    if tasks_block:
+        user_prompt += f"\n\n{tasks_block}"
 
     image_b64 = base64.b64encode(image.data).decode("utf-8")
     body: dict[str, Any] = {
@@ -532,15 +681,16 @@ def _analyze_with_openai_compat(
         raise AnalyzerError("AI-сервис вернул пустой ответ. Попробуйте ещё раз.")
 
     try:
-        # Убедимся, что JSON разбирается перед Pydantic-валидацией
         parsed = json.loads(cleaned)
+        if isinstance(parsed, dict):
+            parsed = _coerce_raw_relation_fields(parsed)
         draft = TaskDraft.model_validate(parsed)
     except (json.JSONDecodeError, ValidationError) as exc:
         raise AnalyzerError(
             f"AI-сервис вернул ответ в неожиданном формате JSON: {exc}"
         ) from exc
 
-    return _normalize_draft(draft)
+    return _normalize_draft(draft, allowed_task_ids=allowed_ids)
 
 
 def analyze_screenshot(
@@ -548,9 +698,22 @@ def analyze_screenshot(
     config: AppConfig,
     user_comment: str = "",
     now: Optional[datetime] = None,
+    existing_tasks: Optional[list[ExistingTask]] = None,
 ) -> TaskDraft:
-    """Анализирует скриншот выбранным AI-провайдером и возвращает TaskDraft."""
+    """Анализирует скриншот выбранным AI-провайдером и возвращает TaskDraft (со связью при наличии)."""
     current_dt = now or datetime.now()
     if config.ai_provider == "openai_compat":
-        return _analyze_with_openai_compat(image, config, user_comment, current_dt)
-    return _analyze_with_gemini(image, config, user_comment, current_dt)
+        return _analyze_with_openai_compat(
+            image,
+            config,
+            user_comment,
+            current_dt,
+            existing_tasks=existing_tasks,
+        )
+    return _analyze_with_gemini(
+        image,
+        config,
+        user_comment,
+        current_dt,
+        existing_tasks=existing_tasks,
+    )

@@ -650,6 +650,7 @@ def test_pipeline_dispatches_webhook_and_email() -> None:
     expected_wh = pipeline.TaskResult(title="Из пайплайна", description="Описание", mode="webhook", task_id="12")
     with (
         patch.object(pipeline, "analyze_screenshot", return_value=draft),
+        patch.object(pipeline.BitrixWebhookClient, "list_active_tasks", return_value=[]),
         patch.object(pipeline.BitrixWebhookClient, "upload_screenshot", return_value=555) as mock_upload,
         patch.object(pipeline.BitrixWebhookClient, "create_task", return_value=expected_wh) as mock_create,
     ):
@@ -686,10 +687,10 @@ def test_pipeline_dispatches_webhook_and_email() -> None:
 def test_branding_and_icon_assets() -> None:
     assert APP_NAME == "Задачник"
     assert APP_ID == "OlgaKaturkina.Zadachnik.App.1"
-    assert __version__ == "1.3.0"
+    assert __version__ == "1.4.0"
 
     headers = updater._github_headers("", __version__)
-    assert headers["User-Agent"] == "Zadachnik/1.3.0"
+    assert headers["User-Agent"] == "Zadachnik/1.4.0"
 
     png_path = PROJECT_ROOT / "assets" / "zadachnik.png"
     ico_path = PROJECT_ROOT / "assets" / "zadachnik.ico"
@@ -913,7 +914,7 @@ def test_pipeline_runs_ai_and_disk_upload_in_parallel() -> None:
         attach_screenshot=True,
     )
 
-    def fake_ai(image, config, user_comment=""):  # noqa: A002
+    def fake_ai(image, config, user_comment="", existing_tasks=None):  # noqa: A002
         barrier.wait()
         return draft
 
@@ -929,6 +930,7 @@ def test_pipeline_runs_ai_and_disk_upload_in_parallel() -> None:
     )
     with (
         patch.object(pipeline, "analyze_screenshot", side_effect=fake_ai),
+        patch.object(pipeline.BitrixWebhookClient, "list_active_tasks", return_value=[]),
         patch.object(pipeline.BitrixWebhookClient, "upload_screenshot", autospec=True, side_effect=fake_upload),
         patch.object(pipeline.BitrixWebhookClient, "create_task", return_value=expected) as mock_create,
     ):
@@ -947,6 +949,7 @@ def test_pipeline_runs_ai_and_disk_upload_in_parallel() -> None:
 
     with (
         patch.object(pipeline, "analyze_screenshot", return_value=draft),
+        patch.object(pipeline.BitrixWebhookClient, "list_active_tasks", return_value=[]),
         patch.object(pipeline.BitrixWebhookClient, "upload_screenshot", autospec=True, side_effect=fake_upload_fail),
         patch.object(pipeline.BitrixWebhookClient, "create_task", return_value=expected) as mock_create2,
     ):
@@ -1005,7 +1008,6 @@ def test_bitrix_disk_cache_reuses_ids_and_invalidates_on_error() -> None:
         # 3rd upload simulates deleted folder -> invalidates cache, refreshes storage/folder, retries folder upload
         calls.clear()
         folder_fail_once["failed"] = False
-        # trigger the failure branch directly using a fresh side_effect
         seq = [
             _FakeResponse({"error": "ERROR_NOT_FOUND", "error_description": "Folder deleted"}),
             _FakeResponse({"result": [{"ID": "11", "ENTITY_TYPE": "user"}]}),
@@ -1056,6 +1058,264 @@ def test_stage_timings_format_short() -> None:
 
     t_email = pipeline.StageTimings(total_sec=3.1, ai_sec=2.0, email_sec=1.1)
     assert t_email.format_short() == "3.1 с (AI 2.0 с • Почта 1.1 с)"
+
+
+# --- v1.4.0: AI-driven automatic task linking ---
+
+def test_bitrix_list_active_tasks_cache_and_remember() -> None:
+    bitrix_webhook.clear_tasks_cache()
+    try:
+        calls: list[dict] = []
+
+        def fake_post(url: str, json=None, files=None, timeout=None):  # noqa: A002
+            calls.append({"url": url, "json": json or {}})
+            if len(calls) == 1:
+                return _FakeResponse({"error": "ERROR_CORE", "error_description": "Bad filter"})
+            return _FakeResponse(
+                {
+                    "result": {
+                        "tasks": [
+                            {
+                                "id": "62221",
+                                "title": "Настроить доступ ОТиЗ",
+                                "parentId": "0",
+                                "groupId": "7",
+                                "status": "3",
+                                "description": "[B]Важно[/B] проверить права доступа.",
+                            },
+                            {
+                                "ID": "62220",
+                                "TITLE": "Закрытая задача",
+                                "STATUS": "5",
+                            },
+                            {
+                                "id": "62219",
+                                "title": "Доработка формы",
+                                "parentId": "62221",
+                                "status": "2",
+                            },
+                        ]
+                    }
+                }
+            )
+
+        session = MagicMock(spec=requests.Session)
+        session.post.side_effect = fake_post
+        client = bitrix_webhook.BitrixWebhookClient(
+            "https://tasks.bitrix24.example/rest/5/tok/",
+            session=session,
+            use_cache=True,
+        )
+
+        # Fallback strips closed task 62220, parses both camelCase & UPPERCASE, strips BBCode
+        tasks = client.list_active_tasks(limit=20)
+        assert len(calls) == 2
+        assert [t.task_id for t in tasks] == [62221, 62219]
+        assert tasks[0].description_snippet == "Важно проверить права доступа."
+        assert tasks[1].parent_id == 62221
+
+        # Second call hits TTL cache (no new HTTP requests)
+        cached = client.list_active_tasks(limit=20)
+        assert len(calls) == 2
+        assert [t.task_id for t in cached] == [62221, 62219]
+
+        # remember_created_task prepends immediately to cache
+        client.remember_created_task(bitrix_webhook.ExistingTask(task_id=62230, title="Новая задача"))
+        updated = client.list_active_tasks(limit=20)
+        assert len(calls) == 2
+        assert [t.task_id for t in updated] == [62230, 62221, 62219]
+    finally:
+        bitrix_webhook.clear_tasks_cache()
+
+
+def test_bitrix_create_task_subtask_related_and_parent_fallback() -> None:
+    cfg = config.AppConfig(
+        bitrix_webhook_url="https://rel.bitrix24.example/rest/5/tok/",
+        attach_screenshot=False,
+    )
+    existing = [bitrix_webhook.ExistingTask(task_id=62221, title="Базовая задача ОТиЗ")]
+
+    # 1. Subtask -> PARENT_ID
+    captured: list[dict] = []
+    sess_sub = MagicMock(spec=requests.Session)
+    sess_sub.post.side_effect = lambda url, json=None, files=None, timeout=None: (
+        captured.append(json or {}),
+        _FakeResponse({"result": {"task": {"id": "7001"}}}),
+    )[1]
+    c_sub = bitrix_webhook.BitrixWebhookClient(cfg.bitrix_webhook_url, session=sess_sub)
+    draft_sub = ai_analyzer.TaskDraft(
+        title="Добавить роль",
+        description="Шаг",
+        relation_type="subtask",
+        relation_task_id=62221,
+        relation_reason="Подпункт настройки доступа",
+    )
+    res_sub = c_sub.create_task(draft_sub, None, cfg, existing_tasks=existing)
+    assert captured[0]["fields"]["PARENT_ID"] == 62221
+    assert "DEPENDS_ON" not in captured[0]["fields"]
+    assert res_sub.relation_type == "subtask"
+    assert res_sub.relation_task_id == 62221
+    assert res_sub.relation_task_title == "Базовая задача ОТиЗ"
+    assert res_sub.relation_task_url is not None and "/62221/" in res_sub.relation_task_url
+
+    # 2. Related -> DEPENDS_ON
+    captured.clear()
+    sess_rel = MagicMock(spec=requests.Session)
+    sess_rel.post.side_effect = lambda url, json=None, files=None, timeout=None: (
+        captured.append(json or {}),
+        _FakeResponse({"result": {"task": {"id": "7002"}}}),
+    )[1]
+    c_rel = bitrix_webhook.BitrixWebhookClient(cfg.bitrix_webhook_url, session=sess_rel)
+    draft_rel = ai_analyzer.TaskDraft(
+        title="Проверить уведомления",
+        description="Связанная",
+        relation_type="related",
+        relation_task_id=62221,
+        relation_reason="Та же заявка",
+    )
+    res_rel = c_rel.create_task(draft_rel, None, cfg, existing_tasks=existing)
+    assert captured[0]["fields"]["DEPENDS_ON"] == [62221]
+    assert "PARENT_ID" not in captured[0]["fields"]
+    assert res_rel.relation_type == "related"
+    assert res_rel.relation_task_id == 62221
+
+    # 3. Invalid PARENT_ID error -> retries without PARENT_ID and records warning
+    captured.clear()
+    responses = [
+        _FakeResponse({"error": "ERROR_CORE", "error_description": "Parent not found"}),
+        _FakeResponse({"result": {"task": {"id": "7003"}}}),
+    ]
+    sess_fb = MagicMock(spec=requests.Session)
+    sess_fb.post.side_effect = lambda url, json=None, files=None, timeout=None: (
+        captured.append({"fields": dict((json or {}).get("fields", {}))}),
+        responses.pop(0),
+    )[1]
+    c_fb = bitrix_webhook.BitrixWebhookClient(cfg.bitrix_webhook_url, session=sess_fb)
+    res_fb = c_fb.create_task(draft_sub, None, cfg, existing_tasks=existing)
+    assert len(captured) == 2
+    assert captured[0]["fields"]["PARENT_ID"] == 62221
+    assert "PARENT_ID" not in captured[1]["fields"]
+    assert res_fb.task_id == "7003"
+    assert res_fb.relation_type == "new"
+    assert res_fb.relation_task_id is None
+    assert len(res_fb.warnings) == 1 and "#62221" in res_fb.warnings[0]
+
+
+def test_ai_analyzer_relation_validation_and_prompt_context() -> None:
+    existing = [
+        bitrix_webhook.ExistingTask(
+            task_id=62221,
+            title="Настроить доступ ОТиЗ",
+            description_snippet="СОТ/КОТ",
+        )
+    ]
+    explicit_ids = ai_analyzer._extract_explicit_task_ids(
+        "Продолжение к #99911 и https://b24.example/company/personal/user/5/tasks/task/view/88822/"
+    )
+    assert explicit_ids == {99911, 88822}
+
+    block = ai_analyzer._format_existing_tasks_block(existing)
+    assert "#62221: Настроить доступ ОТиЗ — СОТ/КОТ" in block
+
+    # Rejects hallucinated ID not in allowed set
+    bad = ai_analyzer.TaskDraft(
+        title="Тест",
+        description="Описание",
+        relation_type="subtask",
+        relation_task_id=123456,
+        relation_reason="выдумано",
+    )
+    norm_bad = ai_analyzer._normalize_draft(bad, allowed_task_ids={62221})
+    assert norm_bad.relation_type == "new"
+    assert norm_bad.relation_task_id is None
+    assert norm_bad.relation_reason is None
+
+    # Accepts valid ID and coerces string ID from OpenAI-compat JSON
+    coerced = ai_analyzer._coerce_raw_relation_fields(
+        {
+            "title": "Подзадача",
+            "description": "Детали",
+            "relation_type": "SUBTASK",
+            "relation_task_id": "#62221",
+            "relation_reason": "Часть задачи",
+        }
+    )
+    valid = ai_analyzer.TaskDraft.model_validate(coerced)
+    norm_ok = ai_analyzer._normalize_draft(valid, allowed_task_ids={62221})
+    assert norm_ok.relation_type == "subtask"
+    assert norm_ok.relation_task_id == 62221
+    assert norm_ok.relation_reason == "Часть задачи"
+
+    # Gemini prompt includes task list when existing_tasks passed
+    img = image_utils.prepare_image_bytes(_make_png_bytes())
+    cfg = config.AppConfig(ai_provider="gemini", gemini_api_key="test-key")
+    fake_interaction = SimpleNamespace(
+        output_text=json.dumps(
+            {
+                "title": "Добавить группу",
+                "description": "В рамках задачи",
+                "relation_type": "subtask",
+                "relation_task_id": 62221,
+                "relation_reason": "Тот же модуль ОТиЗ",
+            },
+            ensure_ascii=False,
+        )
+    )
+    fake_client = MagicMock()
+    fake_client.__enter__.return_value = fake_client
+    fake_client.__exit__.return_value = False
+    fake_client.interactions.create.return_value = fake_interaction
+    with patch.object(ai_analyzer.genai, "Client", return_value=fake_client):
+        draft = ai_analyzer.analyze_screenshot(img, cfg, existing_tasks=existing)
+
+    sent_prompt = fake_client.interactions.create.call_args.kwargs["input"][0]["text"]
+    assert "#62221: Настроить доступ ОТиЗ" in sent_prompt
+    assert draft.relation_type == "subtask"
+    assert draft.relation_task_id == 62221
+
+
+def test_pipeline_auto_link_end_to_end() -> None:
+    img = image_utils.prepare_image_bytes(_make_png_bytes())
+    existing = [bitrix_webhook.ExistingTask(task_id=62221, title="Базовая задача")]
+    draft = ai_analyzer.TaskDraft(
+        title="Подшаг",
+        description="Описание",
+        relation_type="subtask",
+        relation_task_id=62221,
+        relation_reason="Прямое продолжение",
+    )
+    cfg = config.AppConfig(
+        delivery_mode="webhook",
+        gemini_api_key="k",
+        bitrix_webhook_url="https://portal.bitrix24.example/rest/1/sec/",
+        attach_screenshot=True,
+        auto_link_tasks=True,
+    )
+    expected = pipeline.TaskResult(
+        title="Подшаг",
+        description="Описание",
+        mode="webhook",
+        task_id="62299",
+        relation_type="subtask",
+        relation_task_id=62221,
+        relation_task_title="Базовая задача",
+        relation_reason="Прямое продолжение",
+    )
+    with (
+        patch.object(pipeline.BitrixWebhookClient, "list_active_tasks", return_value=existing) as mock_list,
+        patch.object(pipeline.BitrixWebhookClient, "upload_screenshot", return_value=111),
+        patch.object(pipeline, "analyze_screenshot", return_value=draft) as mock_ai,
+        patch.object(pipeline.BitrixWebhookClient, "create_task", return_value=expected) as mock_create,
+    ):
+        res = pipeline.process_screenshot_to_task(img, cfg)
+
+    assert mock_list.call_count == 1
+    assert mock_ai.call_args.kwargs["existing_tasks"] == existing
+    assert mock_create.call_args.kwargs["existing_tasks"] == existing
+    assert res.relation_type == "subtask"
+    assert res.relation_task_id == 62221
+    assert res.timings is not None and res.timings.tasks_sec is not None
+
 
 
 

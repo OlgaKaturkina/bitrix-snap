@@ -1,4 +1,4 @@
-"""Оркестратор пайплайна: параллельный AI-анализ и загрузка на Диск Битрикс24 с замерами времени."""
+"""Оркестратор пайплайна: параллельная загрузка на Диск, контекст открытых задач, AI и создание задачи."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ from typing import Callable, Literal, Optional
 import requests
 
 from .ai_analyzer import analyze_screenshot
-from .bitrix_webhook import BitrixError, BitrixWebhookClient
+from .bitrix_webhook import BitrixError, BitrixWebhookClient, ExistingTask
 from .config import AppConfig, validate_ready_for_send
 from .email_sender import send_task_email
 from .image_utils import PreparedImage
@@ -26,11 +26,15 @@ class StageTimings:
     disk_sec: Optional[float] = None
     task_sec: Optional[float] = None
     email_sec: Optional[float] = None
+    tasks_sec: Optional[float] = None
     parallel_disk: bool = False
 
     def format_short(self) -> str:
         """Форматирует компактную строку с общим временем и разбивкой по этапам."""
-        parts = [f"AI {self.ai_sec:.1f} с"]
+        parts: list[str] = []
+        if self.tasks_sec is not None and self.tasks_sec >= 0.05:
+            parts.append(f"Контекст {self.tasks_sec:.1f} с")
+        parts.append(f"AI {self.ai_sec:.1f} с")
         if self.disk_sec is not None:
             suffix = " пар." if self.parallel_disk else ""
             parts.append(f"Диск {self.disk_sec:.1f} с{suffix}")
@@ -53,6 +57,25 @@ class TaskResult:
     warnings: list[str] = field(default_factory=list)
     created_at: str = field(default_factory=lambda: datetime.now().strftime("%H:%M"))
     timings: Optional[StageTimings] = None
+    relation_type: Literal["new", "subtask", "related"] = "new"
+    relation_task_id: Optional[int] = None
+    relation_task_title: Optional[str] = None
+    relation_task_url: Optional[str] = None
+    relation_reason: Optional[str] = None
+
+
+def _fetch_existing_tasks_safe(
+    client: BitrixWebhookClient,
+    config: AppConfig,
+) -> tuple[list[ExistingTask], Optional[float]]:
+    if not config.auto_link_tasks:
+        return [], None
+    t0 = time.perf_counter()
+    try:
+        tasks = client.list_active_tasks(limit=config.auto_link_max_tasks)
+    except (BitrixError, requests.RequestException):
+        tasks = []
+    return tasks, time.perf_counter() - t0
 
 
 def process_screenshot_to_task(
@@ -61,7 +84,7 @@ def process_screenshot_to_task(
     user_comment: str = "",
     on_progress: Optional[Callable[[str], None]] = None,
 ) -> TaskResult:
-    """Выполняет полный цикл создания задачи из скриншота с параллельной загрузкой на Диск."""
+    """Выполняет полный цикл создания задачи из скриншота с AI-подбором связей и параллельным Диском."""
     missing = validate_ready_for_send(config)
     if missing:
         raise ValueError("\n".join(missing))
@@ -73,16 +96,12 @@ def process_screenshot_to_task(
 
         if config.attach_screenshot:
             if on_progress:
-                on_progress("Анализирую скриншот и загружаю его на Диск Битрикс24...")
-
-            def _run_ai():
-                t0 = time.perf_counter()
-                draft_res = analyze_screenshot(
-                    image=image,
-                    config=config,
-                    user_comment=user_comment,
+                msg = (
+                    "Анализирую скриншот, подбираю связь и загружаю на Диск..."
+                    if config.auto_link_tasks
+                    else "Анализирую скриншот и загружаю его на Диск Битрикс24..."
                 )
-                return draft_res, time.perf_counter() - t0
+                on_progress(msg)
 
             def _run_disk():
                 t0 = time.perf_counter()
@@ -99,13 +118,24 @@ def process_screenshot_to_task(
                     )
                     return None, warn, time.perf_counter() - t0
 
+            def _run_ai_with_context():
+                existing_tasks, tasks_sec = _fetch_existing_tasks_safe(client, config)
+                t0 = time.perf_counter()
+                draft_res = analyze_screenshot(
+                    image=image,
+                    config=config,
+                    user_comment=user_comment,
+                    existing_tasks=existing_tasks,
+                )
+                return draft_res, existing_tasks, tasks_sec, time.perf_counter() - t0
+
             executor = ThreadPoolExecutor(max_workers=2)
             ai_failed = False
             try:
-                ai_future = executor.submit(_run_ai)
                 disk_future = executor.submit(_run_disk)
+                ai_future = executor.submit(_run_ai_with_context)
                 try:
-                    draft, ai_sec = ai_future.result()
+                    draft, existing_tasks, tasks_sec, ai_sec = ai_future.result()
                 except Exception:
                     ai_failed = True
                     executor.shutdown(wait=False, cancel_futures=True)
@@ -127,6 +157,7 @@ def process_screenshot_to_task(
                 preuploaded_disk_file_id=disk_file_id,
                 skip_upload=True,
                 extra_warnings=[upload_warning] if upload_warning else None,
+                existing_tasks=existing_tasks,
             )
             task_sec = time.perf_counter() - t_task
             result.timings = StageTimings(
@@ -134,14 +165,25 @@ def process_screenshot_to_task(
                 ai_sec=ai_sec,
                 disk_sec=disk_sec,
                 task_sec=task_sec,
+                tasks_sec=tasks_sec,
                 parallel_disk=True,
             )
             return result
 
         if on_progress:
-            on_progress("Анализирую скриншот...")
+            on_progress(
+                "Анализирую скриншот и подбираю связь..."
+                if config.auto_link_tasks
+                else "Анализирую скриншот..."
+            )
+        existing_tasks, tasks_sec = _fetch_existing_tasks_safe(client, config)
         t_ai = time.perf_counter()
-        draft = analyze_screenshot(image=image, config=config, user_comment=user_comment)
+        draft = analyze_screenshot(
+            image=image,
+            config=config,
+            user_comment=user_comment,
+            existing_tasks=existing_tasks,
+        )
         ai_sec = time.perf_counter() - t_ai
 
         if on_progress:
@@ -152,12 +194,14 @@ def process_screenshot_to_task(
             image=image,
             config=config,
             user_comment=user_comment,
+            existing_tasks=existing_tasks,
         )
         task_sec = time.perf_counter() - t_task
         result.timings = StageTimings(
             total_sec=time.perf_counter() - t_total,
             ai_sec=ai_sec,
             task_sec=task_sec,
+            tasks_sec=tasks_sec,
             parallel_disk=False,
         )
         return result

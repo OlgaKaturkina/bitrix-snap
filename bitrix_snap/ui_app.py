@@ -243,6 +243,27 @@ class ProjectsLoadWorker(QThread):
         self.loaded.emit(projects)
 
 
+class ActiveTasksWarmupWorker(QThread):
+    """Тихий фоновый прогрев кэша открытых задач Битрикс24."""
+
+    def __init__(
+        self,
+        webhook_url: str,
+        limit: int = 40,
+        parent: Optional[QWidget] = None,
+    ) -> None:
+        super().__init__(parent)
+        self._webhook_url = webhook_url
+        self._limit = limit
+
+    def run(self) -> None:
+        try:
+            client = BitrixWebhookClient(self._webhook_url)
+            client.list_active_tasks(limit=self._limit)
+        except Exception:
+            pass
+
+
 class SmtpCheckWorker(QThread):
     """Фоновая проверка SMTP-подключения Gmail."""
 
@@ -832,8 +853,17 @@ class SettingsDialog(QDialog):
         self._attach_cb.setChecked(self._config.attach_screenshot)
         self._deadline_cb = QCheckBox("Автоматически распознавать срок (дедлайн)", page)
         self._deadline_cb.setChecked(self._config.auto_deadline)
+        self._auto_link_cb = QCheckBox(
+            "ИИ-связи с задачами (подзадача / связанная / новая)", page
+        )
+        self._auto_link_cb.setChecked(self._config.auto_link_tasks)
+        self._auto_link_cb.setToolTip(
+            "Загружает список открытых задач Битрикс24 и позволяет AI привязывать скриншот "
+            "как подзадачу (PARENT_ID) или связанную задачу (DEPENDS_ON)."
+        )
         layout.addWidget(self._attach_cb)
         layout.addWidget(self._deadline_cb)
+        layout.addWidget(self._auto_link_cb)
         layout.addStretch(1)
         return page
 
@@ -1366,6 +1396,7 @@ class SettingsDialog(QDialog):
                 "disk_folder_name": self._folder_edit.text().strip() or "Скриншоты для задач",
                 "attach_screenshot": self._attach_cb.isChecked(),
                 "auto_deadline": self._deadline_cb.isChecked(),
+                "auto_link_tasks": self._auto_link_cb.isChecked(),
                 "ai_provider": "openai_compat" if self._prov_openai.isChecked() else "gemini",
                 "gemini_api_key": self._gemini_key_edit.text().strip(),
                 "gemini_model": str(self._model_combo.currentData() or "gemini-4-hydrogen"),
@@ -1444,6 +1475,29 @@ class RecentTaskCard(QFrame):
         self._title_lbl.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         layout.addWidget(self._title_lbl)
 
+        self._relation_lbl: Optional[QLabel] = None
+        if result.relation_type in ("subtask", "related") and result.relation_task_id:
+            prefix = "↳ Подзадача к" if result.relation_type == "subtask" else "↔ Связана с"
+            rel_title = (result.relation_task_title or "").strip()
+            short_title = (rel_title[:42].rstrip() + "…") if len(rel_title) > 43 else rel_title
+            label_text = f"{prefix} #{result.relation_task_id}"
+            if short_title:
+                label_text += f": {short_title}"
+            self._relation_lbl = QLabel(self)
+            self._relation_lbl.setWordWrap(True)
+            self._relation_lbl.setOpenExternalLinks(True)
+            tip_parts = []
+            if rel_title:
+                tip_parts.append(f"#{result.relation_task_id}: {rel_title}")
+            if result.relation_reason:
+                tip_parts.append(f"Причина: {result.relation_reason}")
+            if tip_parts:
+                self._relation_lbl.setToolTip("\n".join(tip_parts))
+            self._relation_raw_text = label_text
+            layout.addWidget(self._relation_lbl)
+        else:
+            self._relation_raw_text = ""
+
         footer = QHBoxLayout()
         footer.setContentsMargins(0, 0, 0, 0)
         footer.setSpacing(8)
@@ -1479,6 +1533,22 @@ class RecentTaskCard(QFrame):
     def apply_theme(self, palette: ThemePalette) -> None:
         self._title_lbl.setStyleSheet(f"font-size: 12.5px; color: {palette.text};")
         self._meta_lbl.setStyleSheet(f"font-size: 11px; color: {palette.text_muted};")
+        if self._relation_lbl is not None:
+            link_color = palette.accent_soft_text if palette.is_dark else palette.accent
+            safe_rel = html.escape(self._relation_raw_text)
+            if self._result.relation_task_url:
+                safe_url = html.escape(self._result.relation_task_url, quote=True)
+                self._relation_lbl.setText(
+                    f'<a style="color: {link_color}; text-decoration: none;" href="{safe_url}">{safe_rel}</a>'
+                )
+            else:
+                self._relation_lbl.setText(safe_rel)
+            self._relation_lbl.setStyleSheet(
+                f"font-size: 11px; color: {link_color}; "
+                f"background-color: {palette.accent_soft_bg}; "
+                f"border: 1px solid {palette.accent_soft_border}; "
+                "border-radius: 6px; padding: 3px 7px;"
+            )
         if self._open_btn is not None:
             self._open_btn.setIcon(make_ui_icon("external", palette.text_secondary, 13))
         if self._email_badge is not None:
@@ -1498,6 +1568,7 @@ class MainWindow(QMainWindow):
         self._icon = app_icon
         self._config = load_config()
         self._send_worker: Optional[SendWorker] = None
+        self._warmup_worker: Optional[ActiveTasksWarmupWorker] = None
         self._update_check_worker: Optional[UpdateCheckWorker] = None
         self._update_download_worker: Optional[UpdateDownloadWorker] = None
         self._available_update: Optional[UpdateInfo] = None
@@ -1534,6 +1605,7 @@ class MainWindow(QMainWindow):
         self._connect_system_theme_signal()
 
         QTimer.singleShot(1800, self._check_updates_silently)
+        QTimer.singleShot(2500, self._warmup_active_tasks)
         self._update_timer = QTimer(self)
         self._update_timer.setInterval(4 * 60 * 60 * 1000)
         self._update_timer.timeout.connect(self._check_updates_silently)
@@ -1721,6 +1793,17 @@ class MainWindow(QMainWindow):
         self._auto_send_cb.toggled.connect(self._on_auto_send_toggled)
         left_layout.addWidget(self._auto_send_cb)
 
+        self._auto_link_cb = QCheckBox(
+            "AI сам выбирает связь (подзадача / связанная / новая)", left_card
+        )
+        self._auto_link_cb.setChecked(self._config.auto_link_tasks)
+        self._auto_link_cb.setToolTip(
+            "Сравнивает скриншот с вашими открытыми задачами Битрикс24 и при явной связи "
+            "создаёт подзадачу (PARENT_ID) или зависимую задачу (DEPENDS_ON)."
+        )
+        self._auto_link_cb.toggled.connect(self._on_auto_link_toggled)
+        left_layout.addWidget(self._auto_link_cb)
+
         self._send_btn = QPushButton("Отправить во входящие", left_card)
         self._send_btn.setObjectName("primaryBtn")
         self._send_btn.setIconSize(QSize(15, 15))
@@ -1866,7 +1949,12 @@ class MainWindow(QMainWindow):
     def quit_app(self) -> None:
         self._is_quitting = True
         self._save_geometry()
-        for worker in (self._send_worker, self._update_check_worker, self._update_download_worker):
+        for worker in (
+            self._send_worker,
+            self._warmup_worker,
+            self._update_check_worker,
+            self._update_download_worker,
+        ):
             if worker is not None and worker.isRunning():
                 worker.wait(2000)
         if self._tray is not None:
@@ -1914,6 +2002,28 @@ class MainWindow(QMainWindow):
     def _on_auto_send_toggled(self, checked: bool) -> None:
         self._config.auto_send_on_paste = checked
         save_config(self._config)
+
+    def _on_auto_link_toggled(self, checked: bool) -> None:
+        self._config.auto_link_tasks = checked
+        save_config(self._config)
+        if checked:
+            self._warmup_active_tasks()
+
+    def _warmup_active_tasks(self) -> None:
+        if (
+            self._config.delivery_mode != "webhook"
+            or not self._config.auto_link_tasks
+            or not self._config.bitrix_webhook_url.strip()
+        ):
+            return
+        if self._warmup_worker is not None and self._warmup_worker.isRunning():
+            return
+        self._warmup_worker = ActiveTasksWarmupWorker(
+            self._config.bitrix_webhook_url,
+            self._config.auto_link_max_tasks,
+            self,
+        )
+        self._warmup_worker.start()
 
     def _refresh_mode_badge(self) -> None:
         missing = validate_ready_for_send(self._config)
@@ -1976,6 +2086,7 @@ class MainWindow(QMainWindow):
 
     def _accept_pasted_image(self, prepared: PreparedImage, force_send: bool = False) -> None:
         self._drop_zone.set_image(prepared)
+        self._warmup_active_tasks()
         self._on_image_ready(prepared, force_send=force_send)
 
     def _on_image_ready(self, _prepared: PreparedImage, force_send: bool = False) -> None:
@@ -2125,8 +2236,12 @@ class MainWindow(QMainWindow):
             dialog.open_tab(tab_index)
         if dialog.exec() == QDialog.DialogCode.Accepted:
             self._config = dialog.updated_config()
+            self._auto_link_cb.blockSignals(True)
+            self._auto_link_cb.setChecked(self._config.auto_link_tasks)
+            self._auto_link_cb.blockSignals(False)
             new_dark = resolve_is_dark(self._config.theme_mode, _detect_qt_dark())
             self._apply_theme(new_dark)
+            self._warmup_active_tasks()
             pending = dialog.pending_update()
             if pending is not None:
                 self._available_update = pending
@@ -2184,7 +2299,12 @@ class MainWindow(QMainWindow):
         self._update_send_button()
 
         if result.mode == "webhook":
-            label = f"Задача #{result.task_id} создана" if result.task_id else "Задача создана"
+            if result.relation_type == "subtask" and result.relation_task_id and result.task_id:
+                label = f"Подзадача #{result.task_id} (к #{result.relation_task_id})"
+            elif result.relation_type == "related" and result.relation_task_id and result.task_id:
+                label = f"Задача #{result.task_id} (связана с #{result.relation_task_id})"
+            else:
+                label = f"Задача #{result.task_id} создана" if result.task_id else "Задача создана"
         else:
             label = "Отправлено письмом в Битрикс24"
 
@@ -2258,7 +2378,12 @@ class MainWindow(QMainWindow):
                 )
             return
 
-        for worker in (self._send_worker, self._update_check_worker, self._update_download_worker):
+        for worker in (
+            self._send_worker,
+            self._warmup_worker,
+            self._update_check_worker,
+            self._update_download_worker,
+        ):
             if worker is not None and worker.isRunning():
                 worker.wait(2000)
         if self._tray is not None:
