@@ -1,14 +1,16 @@
-"""Клиент входящего вебхука Битрикс24: проверка прав, загрузка на Диск и создание задач."""
+"""Клиент входящего вебхука Битрикс24: keep-alive сессии, кэш Диска и создание задач."""
 
 from __future__ import annotations
 
 import base64
 import re
+import threading
 from dataclasses import dataclass
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, Optional
 
 import requests
+from requests.adapters import HTTPAdapter
 
 from .ai_analyzer import TaskDraft, format_description_for_bitrix
 from .config import AppConfig
@@ -24,6 +26,30 @@ PRIORITY_MAP = {
     "normal": "1",
     "high": "2",
 }
+
+_CACHE_LOCK = threading.Lock()
+_SESSION_POOL: dict[str, requests.Session] = {}
+_STORAGE_CACHE: dict[tuple[str, int], int] = {}
+_FOLDER_CACHE: dict[tuple[str, int, str], int] = {}
+
+
+def _get_shared_session(portal_origin: str) -> requests.Session:
+    with _CACHE_LOCK:
+        session = _SESSION_POOL.get(portal_origin)
+        if session is None:
+            session = requests.Session()
+            adapter = HTTPAdapter(pool_connections=4, pool_maxsize=8)
+            session.mount("https://", adapter)
+            session.mount("http://", adapter)
+            _SESSION_POOL[portal_origin] = session
+        return session
+
+
+def clear_disk_cache() -> None:
+    """Очищает кэш ID хранилищ и папок Диска Битрикс24."""
+    with _CACHE_LOCK:
+        _STORAGE_CACHE.clear()
+        _FOLDER_CACHE.clear()
 
 
 class BitrixError(Exception):
@@ -169,10 +195,12 @@ class BitrixWebhookClient:
         webhook_url: str,
         session: Optional[requests.Session] = None,
         timeout: int = 30,
+        use_cache: Optional[bool] = None,
     ) -> None:
         self.info = parse_webhook_url(webhook_url)
-        self.session = session or requests.Session()
+        self.session = session if session is not None else _get_shared_session(self.info.portal_origin)
         self.timeout = timeout
+        self._use_cache = (session is None) if use_cache is None else bool(use_cache)
 
     def _call(self, method: str, payload: Optional[dict[str, Any]] = None) -> Any:
         url = f"{self.info.base_url}{method.strip('/')}.json"
@@ -240,7 +268,6 @@ class BitrixWebhookClient:
                 disk_ok = True
                 messages.append("Диск (disk): OK")
             else:
-                # Попробуем без строгого фильтра по ENTITY_ID
                 all_storages = self._call("disk.storage.getList", {})
                 if isinstance(all_storages, list) and any(
                     isinstance(s, dict) and s.get("ENTITY_TYPE") == "user" for s in all_storages
@@ -353,6 +380,52 @@ class BitrixWebhookClient:
 
         return None
 
+    def _resolve_storage_id(self, user_id: int, force_refresh: bool = False) -> tuple[int, bool]:
+        key = (self.info.base_url, user_id)
+        if self._use_cache and not force_refresh:
+            with _CACHE_LOCK:
+                cached = _STORAGE_CACHE.get(key)
+            if cached is not None:
+                return cached, True
+
+        storage_id = self._find_user_storage_id(user_id)
+        if self._use_cache:
+            with _CACHE_LOCK:
+                _STORAGE_CACHE[key] = storage_id
+        return storage_id, False
+
+    def _resolve_folder_id(
+        self,
+        storage_id: int,
+        folder_name: str,
+        force_refresh: bool = False,
+    ) -> tuple[Optional[int], bool]:
+        norm_name = (folder_name or "").strip().lower()
+        if not norm_name:
+            return None, False
+
+        key = (self.info.base_url, storage_id, norm_name)
+        if self._use_cache and not force_refresh:
+            with _CACHE_LOCK:
+                cached = _FOLDER_CACHE.get(key)
+            if cached is not None:
+                return cached, True
+
+        folder_id = self._ensure_folder_id(storage_id, folder_name)
+        if self._use_cache and folder_id is not None:
+            with _CACHE_LOCK:
+                _FOLDER_CACHE[key] = folder_id
+        return folder_id, False
+
+    def _invalidate_disk_entries(self, user_id: int, storage_id: Optional[int], folder_name: str) -> None:
+        if not self._use_cache:
+            return
+        norm_name = (folder_name or "").strip().lower()
+        with _CACHE_LOCK:
+            _STORAGE_CACHE.pop((self.info.base_url, user_id), None)
+            if storage_id is not None and norm_name:
+                _FOLDER_CACHE.pop((self.info.base_url, storage_id, norm_name), None)
+
     def _complete_two_step_upload(
         self, upload_info: dict[str, Any], image: PreparedImage
     ) -> int:
@@ -400,12 +473,13 @@ class BitrixWebhookClient:
         user_id: int,
         folder_name: str = "Скриншоты для задач",
     ) -> int:
-        """Загружает скриншот на личный Диск пользователя и возвращает ID объекта Диска."""
-        storage_id = self._find_user_storage_id(user_id)
+        """Загружает скриншот на личный Диск пользователя (с кэшем storage_id и folder_id)."""
+        storage_id, used_cached_storage = self._resolve_storage_id(user_id)
         folder_id: Optional[int] = None
+        used_cached_folder = False
         if (folder_name or "").strip():
             try:
-                folder_id = self._ensure_folder_id(storage_id, folder_name)
+                folder_id, used_cached_folder = self._resolve_folder_id(storage_id, folder_name)
             except BitrixError:
                 folder_id = None
 
@@ -424,14 +498,41 @@ class BitrixWebhookClient:
                 )
                 return self._extract_uploaded_file_id(res, image)
             except BitrixError:
-                # Резервный вариант — загрузка в корень хранилища
-                pass
+                if used_cached_folder or used_cached_storage:
+                    self._invalidate_disk_entries(user_id, storage_id, folder_name)
+                    try:
+                        storage_id, used_cached_storage = self._resolve_storage_id(
+                            user_id, force_refresh=True
+                        )
+                        folder_id, used_cached_folder = self._resolve_folder_id(
+                            storage_id, folder_name, force_refresh=True
+                        )
+                        if folder_id is not None:
+                            res = self._call(
+                                "disk.folder.uploadFile",
+                                {"id": folder_id, **common_payload},
+                            )
+                            return self._extract_uploaded_file_id(res, image)
+                    except BitrixError:
+                        # Переходим к резервной загрузке в корень хранилища
+                        pass
 
-        res = self._call(
-            "disk.storage.uploadFile",
-            {"id": storage_id, **common_payload},
-        )
-        return self._extract_uploaded_file_id(res, image)
+        try:
+            res = self._call(
+                "disk.storage.uploadFile",
+                {"id": storage_id, **common_payload},
+            )
+            return self._extract_uploaded_file_id(res, image)
+        except BitrixError:
+            if used_cached_storage:
+                self._invalidate_disk_entries(user_id, storage_id, folder_name)
+                storage_id, _ = self._resolve_storage_id(user_id, force_refresh=True)
+                res = self._call(
+                    "disk.storage.uploadFile",
+                    {"id": storage_id, **common_payload},
+                )
+                return self._extract_uploaded_file_id(res, image)
+            raise
 
     def create_task(
         self,
@@ -439,16 +540,19 @@ class BitrixWebhookClient:
         image: Optional[PreparedImage],
         config: AppConfig,
         user_comment: str = "",
+        preuploaded_disk_file_id: Optional[int] = None,
+        skip_upload: bool = False,
+        extra_warnings: Optional[list[str]] = None,
     ) -> TaskResult:
-        """Создаёт задачу в Битрикс24, при возможности прикрепляя скриншот с Диска."""
+        """Создаёт задачу в Битрикс24, используя предзагруженный или новый файл с Диска."""
         from .pipeline import TaskResult
 
-        warnings: list[str] = []
+        warnings: list[str] = list(extra_warnings or [])
         raw_resp = (config.bitrix_responsible_id or "").strip()
         responsible_id = int(raw_resp) if raw_resp.isdigit() else self.info.user_id
 
-        disk_file_id: Optional[int] = None
-        if config.attach_screenshot and image is not None:
+        disk_file_id: Optional[int] = preuploaded_disk_file_id if skip_upload else None
+        if not skip_upload and config.attach_screenshot and image is not None:
             try:
                 disk_file_id = self.upload_screenshot(
                     image=image,

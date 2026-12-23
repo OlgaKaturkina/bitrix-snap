@@ -650,11 +650,18 @@ def test_pipeline_dispatches_webhook_and_email() -> None:
     expected_wh = pipeline.TaskResult(title="Из пайплайна", description="Описание", mode="webhook", task_id="12")
     with (
         patch.object(pipeline, "analyze_screenshot", return_value=draft),
-        patch.object(pipeline.BitrixWebhookClient, "create_task", return_value=expected_wh),
+        patch.object(pipeline.BitrixWebhookClient, "upload_screenshot", return_value=555) as mock_upload,
+        patch.object(pipeline.BitrixWebhookClient, "create_task", return_value=expected_wh) as mock_create,
     ):
         res_wh = pipeline.process_screenshot_to_task(img, cfg_wh, on_progress=progress_log.append)
     assert res_wh.task_id == "12"
     assert len(progress_log) == 2
+    assert mock_upload.call_count == 1
+    assert mock_create.call_args.kwargs["preuploaded_disk_file_id"] == 555
+    assert mock_create.call_args.kwargs["skip_upload"] is True
+    assert res_wh.timings is not None
+    assert res_wh.timings.parallel_disk is True
+    assert res_wh.timings.disk_sec is not None
 
     cfg_em = config.AppConfig(
         delivery_mode="email",
@@ -670,6 +677,8 @@ def test_pipeline_dispatches_webhook_and_email() -> None:
     ):
         res_em = pipeline.process_screenshot_to_task(img, cfg_em)
     assert res_em.mode == "email"
+    assert res_em.timings is not None
+    assert res_em.timings.email_sec is not None
 
 
 # --- v1.2.0: Задачник branding, assets, theme, win_integration ---
@@ -677,10 +686,10 @@ def test_pipeline_dispatches_webhook_and_email() -> None:
 def test_branding_and_icon_assets() -> None:
     assert APP_NAME == "Задачник"
     assert APP_ID == "OlgaKaturkina.Zadachnik.App.1"
-    assert __version__ == "1.2.2"
+    assert __version__ == "1.3.0"
 
     headers = updater._github_headers("", __version__)
-    assert headers["User-Agent"] == "Zadachnik/1.2.2"
+    assert headers["User-Agent"] == "Zadachnik/1.3.0"
 
     png_path = PROJECT_ROOT / "assets" / "zadachnik.png"
     ico_path = PROJECT_ROOT / "assets" / "zadachnik.ico"
@@ -887,5 +896,166 @@ def test_python_updater_script_compiles_executes_and_avoids_detached_process(tmp
     detached_flag = getattr(updater.subprocess, "DETACHED_PROCESS", 0x00000008)
     assert (launched_kwargs.get("creationflags", 0) & detached_flag) == 0
     assert launched_kwargs["close_fds"] is True
+
+
+# --- v1.3.0: Parallel upload, Disk cache/keep-alive, fast images, timings ---
+
+def test_pipeline_runs_ai_and_disk_upload_in_parallel() -> None:
+    import threading
+
+    barrier = threading.Barrier(2, timeout=3.0)
+    img = image_utils.prepare_image_bytes(_make_png_bytes())
+    draft = ai_analyzer.TaskDraft(title="Параллельная задача", description="Текст")
+    cfg = config.AppConfig(
+        delivery_mode="webhook",
+        gemini_api_key="k",
+        bitrix_webhook_url="https://portal.bitrix24.example/rest/1/sec/",
+        attach_screenshot=True,
+    )
+
+    def fake_ai(image, config, user_comment=""):  # noqa: A002
+        barrier.wait()
+        return draft
+
+    def fake_upload(self, image, user_id, folder_name=""):
+        barrier.wait()
+        return 777
+
+    expected = pipeline.TaskResult(
+        title="Параллельная задача",
+        description="Текст",
+        mode="webhook",
+        task_id="42",
+    )
+    with (
+        patch.object(pipeline, "analyze_screenshot", side_effect=fake_ai),
+        patch.object(pipeline.BitrixWebhookClient, "upload_screenshot", autospec=True, side_effect=fake_upload),
+        patch.object(pipeline.BitrixWebhookClient, "create_task", return_value=expected) as mock_create,
+    ):
+        res = pipeline.process_screenshot_to_task(img, cfg)
+
+    assert res.task_id == "42"
+    assert mock_create.call_args.kwargs["preuploaded_disk_file_id"] == 777
+    assert mock_create.call_args.kwargs["skip_upload"] is True
+    assert res.timings is not None
+    assert res.timings.parallel_disk is True
+    assert res.timings.disk_sec is not None
+
+    # Graceful fallback warning when parallel Disk upload fails
+    def fake_upload_fail(self, image, user_id, folder_name=""):
+        raise bitrix_webhook.BitrixError("Диск недоступен")
+
+    with (
+        patch.object(pipeline, "analyze_screenshot", return_value=draft),
+        patch.object(pipeline.BitrixWebhookClient, "upload_screenshot", autospec=True, side_effect=fake_upload_fail),
+        patch.object(pipeline.BitrixWebhookClient, "create_task", return_value=expected) as mock_create2,
+    ):
+        res2 = pipeline.process_screenshot_to_task(img, cfg)
+
+    assert res2.task_id == "42"
+    assert mock_create2.call_args.kwargs["preuploaded_disk_file_id"] is None
+    assert mock_create2.call_args.kwargs["skip_upload"] is True
+    warns = mock_create2.call_args.kwargs["extra_warnings"]
+    assert len(warns) == 1 and "Диск недоступен" in warns[0]
+
+
+def test_bitrix_disk_cache_reuses_ids_and_invalidates_on_error() -> None:
+    bitrix_webhook.clear_disk_cache()
+    try:
+        # Shared keep-alive session for the same portal
+        c1 = bitrix_webhook.BitrixWebhookClient("https://cache.bitrix24.example/rest/9/tok/")
+        c2 = bitrix_webhook.BitrixWebhookClient("https://cache.bitrix24.example/rest/9/tok/")
+        assert c1.session is c2.session
+
+        calls: list[str] = []
+        folder_fail_once = {"failed": False}
+
+        def fake_post(url: str, json=None, files=None, timeout=None):  # noqa: A002
+            method = url.rsplit("/", 1)[-1]
+            calls.append(method)
+            if method == "disk.storage.getList.json":
+                return _FakeResponse({"result": [{"ID": "11", "ENTITY_TYPE": "user"}]})
+            if method == "disk.storage.getChildren.json":
+                return _FakeResponse({"result": [{"ID": "22", "NAME": "Скриншоты для задач", "TYPE": "folder"}]})
+            if method == "disk.folder.uploadFile.json":
+                if (json or {}).get("id") == 22 and not folder_fail_once["failed"] and len(calls) > 4:
+                    folder_fail_once["failed"] = True
+                    return _FakeResponse({"error": "ERROR_NOT_FOUND", "error_description": "Folder deleted"})
+                return _FakeResponse({"result": {"ID": 5001}})
+            raise AssertionError(f"Unexpected method: {method}")
+
+        session = MagicMock(spec=requests.Session)
+        session.post.side_effect = fake_post
+        client = bitrix_webhook.BitrixWebhookClient(
+            "https://cache.bitrix24.example/rest/9/tok/",
+            session=session,
+            use_cache=True,
+        )
+        img = image_utils.prepare_image_bytes(_make_png_bytes(), source_name="c.png")
+
+        # 1st upload resolves storage & folder and caches them
+        assert client.upload_screenshot(img, user_id=9, folder_name="Скриншоты для задач") == 5001
+        assert calls == ["disk.storage.getList.json", "disk.storage.getChildren.json", "disk.folder.uploadFile.json"]
+
+        # 2nd upload hits cache — only 1 HTTP call
+        calls.clear()
+        assert client.upload_screenshot(img, user_id=9, folder_name="Скриншоты для задач") == 5001
+        assert calls == ["disk.folder.uploadFile.json"]
+
+        # 3rd upload simulates deleted folder -> invalidates cache, refreshes storage/folder, retries folder upload
+        calls.clear()
+        folder_fail_once["failed"] = False
+        # trigger the failure branch directly using a fresh side_effect
+        seq = [
+            _FakeResponse({"error": "ERROR_NOT_FOUND", "error_description": "Folder deleted"}),
+            _FakeResponse({"result": [{"ID": "11", "ENTITY_TYPE": "user"}]}),
+            _FakeResponse({"result": [{"ID": "33", "NAME": "Скриншоты для задач", "TYPE": "folder"}]}),
+            _FakeResponse({"result": {"ID": 5002}}),
+        ]
+        session.post.side_effect = lambda url, json=None, files=None, timeout=None: (calls.append(url.rsplit("/", 1)[-1]), seq.pop(0))[1]
+        assert client.upload_screenshot(img, user_id=9, folder_name="Скриншоты для задач") == 5002
+        assert calls == [
+            "disk.folder.uploadFile.json",
+            "disk.storage.getList.json",
+            "disk.storage.getChildren.json",
+            "disk.folder.uploadFile.json",
+        ]
+    finally:
+        bitrix_webhook.clear_disk_cache()
+
+
+def test_prepare_image_passthrough_png_and_raw_rgb_stride() -> None:
+    # Suitable PNG is passed through byte-for-byte without re-encoding
+    raw_png = _make_png_bytes(width=120, height=80, color=(12, 34, 56))
+    prepared = image_utils.prepare_image_bytes(raw_png, source_name="screen.png")
+    assert prepared.data == raw_png
+    assert prepared.mime_type == "image/png"
+    assert prepared.width == 120 and prepared.height == 80
+
+    # Odd width (101x73) with 4-byte padded stride decodes accurately
+    w, h = 101, 73
+    stride = ((w * 3 + 3) // 4) * 4
+    rows = []
+    for y in range(h):
+        row = bytes([(x % 256, y % 256, 77)[i] for x in range(w) for i in range(3)])
+        rows.append(row + b"\x00" * (stride - w * 3))
+    raw_rgb = b"".join(rows)
+    from_raw = image_utils.prepare_raw_rgb_image(raw_rgb, width=w, height=h, stride=stride, source_name="clip.png")
+    assert from_raw.mime_type == "image/png"
+    assert from_raw.width == w and from_raw.height == h
+    with Image.open(io.BytesIO(from_raw.data)) as decoded:
+        assert decoded.getpixel((100, 72)) == (100, 72, 77)
+
+
+def test_stage_timings_format_short() -> None:
+    t_par = pipeline.StageTimings(total_sec=2.4, ai_sec=1.9, disk_sec=0.8, task_sec=0.5, parallel_disk=True)
+    assert t_par.format_short() == "2.4 с (AI 1.9 с • Диск 0.8 с пар. • Задача 0.5 с)"
+
+    t_no_attach = pipeline.StageTimings(total_sec=2.0, ai_sec=1.5, task_sec=0.5, parallel_disk=False)
+    assert t_no_attach.format_short() == "2.0 с (AI 1.5 с • Задача 0.5 с)"
+
+    t_email = pipeline.StageTimings(total_sec=3.1, ai_sec=2.0, email_sec=1.1)
+    assert t_email.format_short() == "3.1 с (AI 2.0 с • Почта 1.1 с)"
+
 
 

@@ -1,4 +1,4 @@
-"""Подготовка скриншотов: поворот EXIF, сжатие, подбор формата и безопасное имя файла."""
+"""Подготовка скриншотов: поворот EXIF, быстрое сжатие, pass-through PNG и безопасное имя файла."""
 
 from __future__ import annotations
 
@@ -52,7 +52,7 @@ def sanitize_filename(name: str, fallback_ext: str = ".png") -> str:
 
 def _encode_png(img: Image.Image) -> bytes:
     buf = io.BytesIO()
-    img.save(buf, format="PNG", optimize=True)
+    img.save(buf, format="PNG", compress_level=3)
     return buf.getvalue()
 
 
@@ -68,7 +68,7 @@ def _flatten_to_rgb(img: Image.Image) -> Image.Image:
 def _encode_jpeg(img: Image.Image, quality: int) -> bytes:
     buf = io.BytesIO()
     rgb = _flatten_to_rgb(img)
-    rgb.save(buf, format="JPEG", quality=quality, optimize=True)
+    rgb.save(buf, format="JPEG", quality=quality)
     return buf.getvalue()
 
 
@@ -77,23 +77,13 @@ def _replace_extension(filename: str, new_ext: str) -> str:
     return sanitize_filename(f"{p.stem}{new_ext}", fallback_ext=new_ext)
 
 
-def prepare_image_bytes(
-    raw_bytes: bytes,
+def prepare_pil_image(
+    img: Image.Image,
     source_name: Optional[str] = None,
     max_side: int = 2048,
     max_bytes: int = 12 * 1024 * 1024,
 ) -> PreparedImage:
-    """Открывает изображение, масштабирует при необходимости и кодирует в PNG или JPEG."""
-    if not raw_bytes:
-        raise ValueError("Пустой файл изображения.")
-
-    try:
-        with Image.open(io.BytesIO(raw_bytes)) as opened:
-            img = ImageOps.exif_transpose(opened)
-            img.load()
-    except (UnidentifiedImageError, OSError) as exc:
-        raise ValueError(f"Не удалось прочитать изображение: {exc}") from exc
-
+    """Масштабирует PIL-изображение при необходимости и быстро кодирует в PNG или JPEG."""
     width, height = img.size
     if max(width, height) > max_side:
         scale = max_side / float(max(width, height))
@@ -130,6 +120,60 @@ def prepare_image_bytes(
         width=width,
         height=height,
     )
+
+
+def prepare_raw_rgb_image(
+    raw_bytes: bytes,
+    width: int,
+    height: int,
+    stride: int,
+    source_name: Optional[str] = None,
+    max_side: int = 2048,
+    max_bytes: int = 12 * 1024 * 1024,
+) -> PreparedImage:
+    """Готовит изображение напрямую из буфера RGB888 (с учётом выравнивания stride) без лишнего PNG."""
+    if not raw_bytes or width <= 0 or height <= 0:
+        raise ValueError("Пустой буфер изображения.")
+    if stride < width * 3 or len(raw_bytes) < stride * height:
+        raise ValueError("Некорректные размеры буфера RGB888.")
+    img = Image.frombuffer("RGB", (width, height), raw_bytes, "raw", "RGB", stride, 1).copy()
+    return prepare_pil_image(img, source_name=source_name, max_side=max_side, max_bytes=max_bytes)
+
+
+def prepare_image_bytes(
+    raw_bytes: bytes,
+    source_name: Optional[str] = None,
+    max_side: int = 2048,
+    max_bytes: int = 12 * 1024 * 1024,
+) -> PreparedImage:
+    """Открывает изображение, избегает перекодирования подходящих PNG и масштабирует при необходимости."""
+    if not raw_bytes:
+        raise ValueError("Пустой файл изображения.")
+
+    try:
+        with Image.open(io.BytesIO(raw_bytes)) as opened:
+            orientation = opened.getexif().get(274)
+            width, height = opened.size
+            if (
+                opened.format == "PNG"
+                and orientation in (None, 1)
+                and max(width, height) <= max_side
+                and len(raw_bytes) <= max_bytes
+            ):
+                base_name = sanitize_filename(source_name or "", fallback_ext=".png")
+                return PreparedImage(
+                    data=raw_bytes,
+                    mime_type="image/png",
+                    filename=_replace_extension(base_name, ".png"),
+                    width=width,
+                    height=height,
+                )
+            img = ImageOps.exif_transpose(opened)
+            img.load()
+    except (UnidentifiedImageError, OSError) as exc:
+        raise ValueError(f"Не удалось прочитать изображение: {exc}") from exc
+
+    return prepare_pil_image(img, source_name=source_name, max_side=max_side, max_bytes=max_bytes)
 
 
 def load_image_file(path: Path) -> PreparedImage:

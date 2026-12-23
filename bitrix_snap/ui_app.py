@@ -75,7 +75,12 @@ from .config import (
 )
 from .email_sender import test_smtp_connection
 from .icons import load_app_icon, make_ui_icon
-from .image_utils import PreparedImage, load_image_file, prepare_image_bytes
+from .image_utils import (
+    PreparedImage,
+    load_image_file,
+    prepare_image_bytes,
+    prepare_raw_rgb_image,
+)
 from .pipeline import TaskResult, process_screenshot_to_task
 from .theme import (
     ThemePalette,
@@ -110,6 +115,18 @@ def _qimage_to_png_bytes(qimg: QImage) -> bytes:
     return bytes(byte_array.data())
 
 
+def _prepare_qimage_fast(qimg: QImage) -> PreparedImage:
+    try:
+        rgb = qimg.convertToFormat(QImage.Format.Format_RGB888)
+        stride = int(rgb.bytesPerLine())
+        height = int(rgb.height())
+        width = int(rgb.width())
+        raw_bytes = bytes(rgb.constBits())[: stride * height]
+        return prepare_raw_rgb_image(raw_bytes, width=width, height=height, stride=stride)
+    except Exception:
+        return prepare_image_bytes(_qimage_to_png_bytes(qimg))
+
+
 def _extract_image_from_mimedata(mime_data) -> Optional[PreparedImage]:
     if mime_data is None:
         return None
@@ -117,9 +134,9 @@ def _extract_image_from_mimedata(mime_data) -> Optional[PreparedImage]:
     if mime_data.hasImage():
         raw_img = mime_data.imageData()
         if isinstance(raw_img, QImage) and not raw_img.isNull():
-            return prepare_image_bytes(_qimage_to_png_bytes(raw_img))
+            return _prepare_qimage_fast(raw_img)
         if isinstance(raw_img, QPixmap) and not raw_img.isNull():
-            return prepare_image_bytes(_qimage_to_png_bytes(raw_img.toImage()))
+            return _prepare_qimage_fast(raw_img.toImage())
 
     if mime_data.hasUrls():
         for url in mime_data.urls():
@@ -1432,9 +1449,13 @@ class RecentTaskCard(QFrame):
         footer.setSpacing(8)
 
         meta_parts = [result.created_at, "Вебхук" if result.mode == "webhook" else "Почта"]
+        if result.timings is not None:
+            meta_parts.append(f"{result.timings.total_sec:.1f} с")
         if result.warnings:
             meta_parts.append("без вложения")
         self._meta_lbl = QLabel(" • ".join(meta_parts), self)
+        if result.timings is not None:
+            self._meta_lbl.setToolTip(result.timings.format_short())
         footer.addWidget(self._meta_lbl, 1)
 
         self._open_btn: Optional[QPushButton] = None
@@ -2168,9 +2189,19 @@ class MainWindow(QMainWindow):
             label = "Отправлено письмом в Битрикс24"
 
         if result.warnings:
-            self._show_neutral_status(f"⚠ {label}: {result.warnings[0]}")
+            if result.timings is not None:
+                self._show_neutral_status(
+                    f"⚠ {label} ({result.timings.total_sec:.1f} с): {result.warnings[0]}"
+                )
+            else:
+                self._show_neutral_status(f"⚠ {label}: {result.warnings[0]}")
         else:
-            self._show_success_status(f"✓ {label}: {result.title}")
+            if result.timings is not None:
+                self._show_success_status(
+                    f"✓ {label}: {result.title} — {result.timings.format_short()}"
+                )
+            else:
+                self._show_success_status(f"✓ {label}: {result.title}")
 
         self._prepend_recent_card(result)
 
